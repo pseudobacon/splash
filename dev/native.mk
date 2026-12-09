@@ -129,6 +129,10 @@ TEST_GGUF_MOE_AIR := $(ENGINE_TEST_BUILD)/gguf-moe.air
 # Every hash the weight tests compare against, and how to update them.
 WEIGHT_GOLDENS := dev/tests/fixtures/weight-goldens/goldens.json
 MLX_QUANTIZATION_FIXTURE := dev/tests/fixtures/mlx-quantization/fixture.json
+# Packed EXL3 tensors with the weights a reference decoder read from them, so
+# model/Exl3Codec.hpp is checked against something already known right. Written
+# by the reference implementation's own exporter; regenerate, never edit.
+EXL3_CODEC_FIXTURE := dev/tests/fixtures/exl3-codec.bin
 # An MLX config.json and a DFlash2 draft config built like each family's.
 MODEL_CONFIGS := dev/tests/fixtures/model-configs
 TEST_KV_PAGE_CACHE_TEST := $(ENGINE_TEST_BUILD)/kv-page-cache
@@ -250,6 +254,7 @@ TEST_SPARSE_ROW_STORE := $(ENGINE_TEST_BUILD)/sparse-row-store
 TEST_SSD_READERS := $(ENGINE_TEST_BUILD)/ssd-readers
 TEST_SLOT_RECYCLER := $(ENGINE_TEST_BUILD)/slot-recycler
 TEST_EXPERT_CHUNK_LAYOUT := $(ENGINE_TEST_BUILD)/expert-chunk-layout
+TEST_EXL3_CODEC := $(ENGINE_TEST_BUILD)/exl3-codec
 TEST_VERIFY_BUDGET := $(ENGINE_TEST_BUILD)/verify-budget
 TEST_LOOKUP_PROPOSALS := $(ENGINE_TEST_BUILD)/lookup-proposals
 TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
@@ -257,7 +262,7 @@ TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_EXL3_CODEC) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
@@ -443,6 +448,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
 		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
+		$(TEST_EXL3_CODEC) \
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
@@ -746,6 +752,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SPARSE_ROW_STORE)
 	$(ENGINE_CPU_STEP) $(TEST_SSD_READERS)
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_RECYCLER)
+	$(ENGINE_CPU_STEP) $(TEST_EXL3_CODEC) $(EXL3_CODEC_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
 	$(ENGINE_CPU_STEP) $(TEST_LOOKUP_PROPOSALS) dev/tests/engine/lookup_replay_fixture.txt
@@ -988,6 +995,10 @@ $(TEST_ELASTIC_KV_TEST) $(TEST_ELASTIC_KV_ASAN) $(TEST_ELASTIC_KV_TSAN): \
 		runtime/engine/KvPool.cpp dev/tests/engine/elastic_kv_pool_test.cpp
 $(TEST_SLOT_RECYCLER) $(TEST_SLOT_RECYCLER_ASAN) $(TEST_SLOT_RECYCLER_TSAN): \
 		runtime/model/SlotRecycler.cpp dev/tests/engine/slot_recycler_test.cpp
+# The EXL3 codec is header-only, so its test links nothing but itself. Its
+# fixture is a recipe argument rather than a prerequisite, as the other
+# fixture-taking suites' are: TEST_INPUTS would hand a .bin to the linker.
+$(TEST_EXL3_CODEC): dev/tests/engine/exl3_codec_test.cpp
 $(TEST_PERSISTENT_CACHE) $(TEST_PERSISTENT_CACHE_ASAN) $(TEST_PERSISTENT_CACHE_TSAN): \
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
 		dev/tests/engine/persistent_cache_test.cpp
