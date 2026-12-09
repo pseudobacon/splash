@@ -194,7 +194,7 @@ int main(int argc, char **argv) {
       for (uint32_t j = 0; j < c.suhWords; ++j) signs[j] = fromHalf(c.suh[j]);
       std::vector<float> got(size_t(c.rows) * c.columns, 0.0f);
       for (uint32_t r = 0; r < c.rows; ++r)
-        sm::exl3::decodeEmbedRow(c.trellis.data() + size_t(r) * rings * wordsPerRing, rings, signs.data(),
+        sm::exl3::decodeEmbedRow(reinterpret_cast<const uint16_t *>(c.trellis.data()) + size_t(r) * rings * wordsPerRing, rings, signs.data(),
                                  got.data() + size_t(r) * c.columns);
       requireAgrees(c.name, got, c);
       continue;
@@ -203,7 +203,7 @@ int main(int argc, char **argv) {
     // decodeTensor takes the scales as the checkpoint stores them, float16
     // bits, and widens them itself.
     const std::vector<float> got =
-        sm::exl3::decodeTensor(c.trellis.data(), c.rows, c.columns, c.bits, c.suh.data(), c.svh.data());
+        sm::exl3::decodeTensor(reinterpret_cast<const int16_t *>(c.trellis.data()), c.rows, c.columns, c.bits, c.suh.data(), c.svh.data());
     requireAgrees(c.name, got, c);
   }
 

@@ -42,11 +42,9 @@
 // table of signs. decodeEmbedRow reads those.
 
 #include <bit>
-#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace splash::model::exl3 {
@@ -194,12 +192,6 @@ inline void rotateTile128(float *tile, uint32_t leading) noexcept {
 // the reconstruction
 // ---------------------------------------------------------------------------
 
-struct TensorLayout {
-  uint32_t rows = 0;     // N
-  uint32_t columns = 0;  // K
-  uint32_t bits = 0;     // 4, 5, 6 or 8 here
-};
-
 // The rotated-basis matrix of a trellis tensor, [N, K].
 //
 // `trellis` is the checkpoint's slab in its own order, [K/16, N/16, 16*bits]
@@ -207,13 +199,17 @@ struct TensorLayout {
 // at kt * (N/16) + nt and lands at columns [kt*16, kt*16+16), rows
 // [nt*16, nt*16+16). Reading the two dimensions the other way round runs off
 // the end of the slab on any tensor that is not square.
-[[nodiscard]] inline std::vector<float> decodeRotated(const void *trellis, uint32_t rows, uint32_t columns,
+//
+// The pointers are typed rather than void because the slab and the two scales
+// are three different integer widths of the same 16 bits, and a caller that
+// widened a scale before passing it would otherwise compile and decode noise.
+[[nodiscard]] inline std::vector<float> decodeRotated(const int16_t *trellis, uint32_t rows, uint32_t columns,
                                                       uint32_t bits) {
   if (rows % 16 || columns % 16) throw std::invalid_argument("an EXL3 tensor's sides must be whole 16x16 tiles");
   if (bits < 1 || bits > 8) throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8");
   const uint32_t columnTiles = columns / 16, rowTiles = rows / 16;
   const uint32_t tileWords = 16 * bits;  // uint16 per tile
-  const int16_t *slab = static_cast<const int16_t *>(trellis);
+  const uint16_t *slab = reinterpret_cast<const uint16_t *>(trellis);
 
   std::vector<float> out(size_t(rows) * columns, 0.0f);
   const std::vector<uint32_t> &perm = tensorCorePerm();
@@ -222,7 +218,7 @@ struct TensorLayout {
 
   for (uint32_t kt = 0; kt < columnTiles; ++kt) {
     for (uint32_t nt = 0; nt < rowTiles; ++nt) {
-      const uint16_t *words = reinterpret_cast<const uint16_t *>(slab + (size_t(kt) * rowTiles + nt) * tileWords);
+      const uint16_t *words = slab + (size_t(kt) * rowTiles + nt) * tileWords;
       unpackTile(words, bits, states.data());
       for (uint32_t p = 0; p < 256; ++p) tile[perm[p]] = decodeMul1(states[p]);
       // A tile's own first index runs along the tensor's COLUMNS and its second
@@ -248,18 +244,19 @@ struct TensorLayout {
     throw std::invalid_argument("EXL3's Hadamard tiles are 128x128, so both sides must be whole tiles");
 
   std::vector<float> out = rotated;
-  float tile[128 * 128];
+  // rotateTile128 takes a leading, so a tile is rotated where it lies rather
+  // than copied into a 128x128 scratch: 64 KB off the stack of whichever thread
+  // loads, and one less pass over the matrix.
   for (uint32_t rowBlock = 0; rowBlock < rows; rowBlock += 128) {
     for (uint32_t colBlock = 0; colBlock < columns; colBlock += 128) {
-      for (uint32_t r = 0; r < 128; ++r)
-        std::memcpy(tile + r * 128, out.data() + (size_t(rowBlock + r)) * columns + colBlock, 128 * sizeof(float));
-      rotateTile128(tile, 128);
-      // The rotated tile is what goes back, carrying r_scale squared (both
-      // sides were rotated) and the row's own scale.
+      float *tile = out.data() + (size_t(rowBlock + 0)) * columns + colBlock;
+      rotateTile128(tile, columns);
+      // Both sides were rotated, so the tile carries r_scale squared, and each
+      // row carries its own scale.
       for (uint32_t r = 0; r < 128; ++r) {
-        float *row = out.data() + (size_t(rowBlock + r)) * columns + colBlock;
+        float *row = tile + (size_t)r * columns;
         const float scale = svh[rowBlock + r] * kTileScale;
-        for (uint32_t c = 0; c < 128; ++c) row[c] = tile[r * 128 + c] * scale;
+        for (uint32_t c = 0; c < 128; ++c) row[c] *= scale;
       }
     }
   }
@@ -270,16 +267,17 @@ struct TensorLayout {
   return out;
 }
 
-// A tensor's weights, trellis and both scales in, original basis out.
-[[nodiscard]] inline std::vector<float> decodeTensor(const void *trellis, uint32_t rows, uint32_t columns,
-                                                     uint32_t bits, const void *suhHalf, const void *svhHalf) {
+// A tensor's weights, trellis and both scales in, original basis out. The
+// scales are the checkpoint's float16 bits, not widened floats: this widens
+// them, and a caller that pre-widened them would have its values read as bit
+// patterns.
+[[nodiscard]] inline std::vector<float> decodeTensor(const int16_t *trellis, uint32_t rows, uint32_t columns,
+                                                     uint32_t bits, const uint16_t *suh, const uint16_t *svh) {
   const std::vector<float> rotated = decodeRotated(trellis, rows, columns, bits);
-  std::vector<float> suh(columns), svh(rows);
-  const uint16_t *su = static_cast<const uint16_t *>(suhHalf);
-  const uint16_t *sv = static_cast<const uint16_t *>(svhHalf);
-  for (uint32_t i = 0; i < columns; ++i) suh[i] = fromHalf(su[i]);
-  for (uint32_t i = 0; i < rows; ++i) svh[i] = fromHalf(sv[i]);
-  return reconstruct(rotated, rows, columns, suh.data(), svh.data());
+  std::vector<float> suhWide(columns), svhWide(rows);
+  for (uint32_t i = 0; i < columns; ++i) suhWide[i] = fromHalf(suh[i]);
+  for (uint32_t i = 0; i < rows; ++i) svhWide[i] = fromHalf(svh[i]);
+  return reconstruct(rotated, rows, columns, suhWide.data(), svhWide.data());
 }
 
 // ---------------------------------------------------------------------------

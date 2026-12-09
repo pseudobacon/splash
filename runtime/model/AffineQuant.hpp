@@ -12,14 +12,13 @@
 
 #include "model/Bfloat16.hpp"
 #include "metal/abi/QuantFormat.h"
+#include "model/GgufFile.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace splash::model {
 
@@ -34,6 +33,11 @@ namespace splash::model {
 // vector reduction may change, does not reach any output.
 //
 // `weights` is 64 BF16 values; `block` takes the format's block_bytes.
+//
+// A non-finite weight throws GgufError, as it did when this lived in the repack:
+// model/ModelSizing.cpp and the planner's suites catch GgufError by type, and
+// std::invalid_argument derives from logic_error rather than runtime_error, so
+// any other type would slip past them.
 inline void quantizeAffineGroup4(const uint8_t *weights, uint8_t *block) {
   std::array<float, 64> w;
   bool finite = true;
@@ -43,7 +47,7 @@ inline void quantizeAffineGroup4(const uint8_t *weights, uint8_t *block) {
     w[i] = widenBfloat16(bits);
     finite &= std::isfinite(w[i]);
   }
-  if (!finite) throw std::invalid_argument("non-finite weight in a BF16 projection");
+  if (!finite) throw GgufError("non-finite weight in a BF16 projection");
   float minimum = w[0], maximum = w[0];
   for (float value : w) {
     minimum = std::min(minimum, value);
