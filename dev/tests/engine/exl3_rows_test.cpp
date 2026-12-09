@@ -101,6 +101,13 @@ int main(int argc, char **argv) {
 
   const uint32_t caseCount = readU32(in);
   require(caseCount > 0, "the fixture holds no cases");
+  // ONE Tensor for every case, so they all share its address. The strip cache
+  // must key on the packed pieces and not on the Tensor's address: the loader
+  // hands it a Tensor by const reference, and all 256 routed experts of a layer
+  // share a geometry, so an address-keyed cache would hand one expert's weights
+  // to the next. Declaring the Tensor inside the loop would let the compiler
+  // decide whether the addresses collide, which is not a test.
+  Tensor source;
   for (uint32_t i = 0; i < caseCount; ++i) {
     Case c;
     c.name = readName(in);
@@ -121,8 +128,8 @@ int main(int argc, char **argv) {
     if (!in.read(reinterpret_cast<char *>(c.expected.data()), c.expected.size()))
       throw std::runtime_error(c.name + ": its expected rows are truncated");
 
-    const Tensor source{reinterpret_cast<const int16_t *>(t.trellis.data()), t.suh.data(), t.svh.data(), t.rows,
-                        t.columns, t.bits};
+    source = Tensor{reinterpret_cast<const int16_t *>(t.trellis.data()), t.suh.data(), t.svh.data(), t.rows,
+                    t.columns, t.bits};
     std::vector<uint8_t> got(size_t(c.count) * rowBytes, 0xEE);
     sm::exl3::rowsToAf4g64(source, c.first, c.count, c.column, c.span, got.data());
 

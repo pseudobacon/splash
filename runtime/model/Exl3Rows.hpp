@@ -60,8 +60,18 @@ namespace detail {
 // The strip decoded last. One entry, because the loader reads a weight's rows
 // forward and a strip is reused by the runs inside it; a weight's rows are read
 // before the next weight's, so one entry is the whole working set.
+//
+// What identifies a strip is the packed pieces and the geometry, NOT the
+// Tensor's address: a caller passes a Tensor by const reference, and two
+// different tensors built in the same scope land on the same stack address, so
+// keying on &tensor would hand one tensor's weights to the next. The trellis
+// pointer is the stable part -- it points into a source that outlives the model
+// -- and the geometry says whether it is the same tensor read differently.
 struct StripCache {
-  const Tensor *tensor = nullptr;
+  const int16_t *trellis = nullptr;
+  const uint16_t *suh = nullptr;
+  const uint16_t *svh = nullptr;
+  uint32_t rows = 0, columns = 0, bits = 0;
   uint32_t stripRow = 0;
   std::vector<float> weights;  // 128 * columns
 };
@@ -75,14 +85,21 @@ inline StripCache &stripCache() noexcept {
 // from the cache when it holds that strip.
 [[nodiscard]] inline const std::vector<float> &strip(const Tensor &tensor, uint32_t stripRow) {
   StripCache &cache = stripCache();
-  if (cache.tensor == &tensor && cache.stripRow == stripRow && cache.weights.size() == size_t(128) * tensor.columns)
-    return cache.weights;
+  const bool held = cache.trellis == tensor.trellis && cache.suh == tensor.suh && cache.svh == tensor.svh &&
+                    cache.rows == tensor.rows && cache.columns == tensor.columns && cache.bits == tensor.bits &&
+                    cache.stripRow == stripRow && cache.weights.size() == size_t(128) * tensor.columns;
+  if (held) return cache.weights;
 
   std::vector<float> suhWide(tensor.columns), svhWide(128);
   for (uint32_t i = 0; i < tensor.columns; ++i) suhWide[i] = fromHalf(tensor.suh[i]);
   for (uint32_t i = 0; i < 128; ++i) svhWide[i] = fromHalf(tensor.svh[stripRow + i]);
 
-  cache.tensor = &tensor;
+  cache.trellis = tensor.trellis;
+  cache.suh = tensor.suh;
+  cache.svh = tensor.svh;
+  cache.rows = tensor.rows;
+  cache.columns = tensor.columns;
+  cache.bits = tensor.bits;
   cache.stripRow = stripRow;
   cache.weights.assign(size_t(128) * tensor.columns, 0.0f);
   decodeRotatedRows(tensor.trellis, tensor.rows, tensor.columns, tensor.bits, stripRow, stripRow + 128,
