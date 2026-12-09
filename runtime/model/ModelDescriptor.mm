@@ -960,6 +960,29 @@ void requireFineGrainedFp8Quantization(NSDictionary *quantization, std::vector<g
   }
 }
 
+// An EXL3 target's quantization: its config.json's quantization_config of
+// quant_method "exl3", as ExLlamaV3 writes it. Its weights are trellis-packed
+// and scaled rank-1 -- one scale per input column and one per output row, not a
+// scale per group -- so there is no group size or bit width here to check
+// against a kernel: the codec decodes them and Splash requantizes into a native
+// format its kernels already read (model/Exl3Codec.hpp).
+//
+// What a checkpoint does have to declare is its codebook. The format carries
+// three procedural codebooks and Splash decodes mul1; ExLlamaV3 itself decides
+// which one a module uses from a marker tensor's presence rather than from this
+// field, so a checkpoint that declares none is not refused here -- the tensors
+// say, and only they can. A checkpoint that declares a different one is.
+void requireExl3Quantization(NSDictionary *quantization, std::vector<gguf::IntegerScheme> &) {
+  NSString *codebook = quantization[@"codebook"];
+  if (codebook == nil) return;
+  if (![codebook isKindOfClass:[NSString class]])
+    throw std::invalid_argument("quantization_config codebook must be a string");
+  if (![codebook isEqual:@"mul1"])
+    throw std::invalid_argument(std::string("EXL3 weights decode through a procedural codebook and Splash "
+                                           "decodes mul1; this checkpoint declares ") +
+                                std::string(codebook.UTF8String));
+}
+
 // The quantization methods of a transformers quantization_config whose
 // weights the images load, each with the check of its configuration: the one
 // list both the check and its refusal of any other method read.
@@ -974,6 +997,7 @@ constexpr QuantizationMethod kQuantizationMethods[]{
     {"gptq", requireGptqQuantization},
     {"awq", requireAwqQuantization},
     {"auto-round", requireAutoRoundQuantization},
+    {"exl3", requireExl3Quantization},
 };
 
 // A safetensors target's quantization: MLX's "quantization" object, or a

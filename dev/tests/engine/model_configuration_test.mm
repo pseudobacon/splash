@@ -566,6 +566,36 @@ void testQuantization(const std::filesystem::path &fixtures) {
        })
     refuses(modelOptimizer(refused.model, refused.quantization), refused.error,
             "a Model Optimizer quantization was accepted with " + refused.quantization.substr(0, 200));
+  // EXL3, as ExLlamaV3 writes it: its weights are trellis-packed and scaled
+  // rank-1, so there is no group size or bit width for a config to state and
+  // no kernel's format to match. What it does declare is its codebook, and a
+  // checkpoint naming one Splash does not decode is refused. Naming none is not
+  // a refusal: ExLlamaV3 reads the codebook from a marker tensor's presence, so
+  // only the tensors can say, and they are not in a config.
+  const auto exl3 = [&](const SourceModel &model, std::string_view quantization) {
+    return withQuantizationConfig(model, R"({"quant_method": "exl3", )" + std::string(quantization) + "}");
+  };
+  for (const auto &[model, accepted] : std::initializer_list<std::pair<const SourceModel &, std::string>>{
+           {dense, R"("codebook": "mul1")"},
+           {dense, ""},
+           // The averages a conversion reports are not a constraint: Splash
+           // decodes whatever width each tensor holds.
+           {moe, R"("codebook": "mul1", "bits": 4.17, "head_bits": 5, "mtp_bits": 4)"},
+       })
+    static_cast<void>(inspect(exl3(model, accepted)));
+  struct RefusedExl3 final {
+    const SourceModel &model;
+    std::string quantization;
+    std::string_view error;
+  };
+  for (const RefusedExl3 &refused : std::initializer_list<RefusedExl3>{
+           {dense, R"("codebook": "mcg")",
+            "EXL3 weights decode through a procedural codebook and Splash decodes mul1; this checkpoint "
+            "declares mcg"},
+           {dense, R"("codebook": 2)", "quantization_config codebook must be a string"},
+       })
+    refuses(exl3(refused.model, refused.quantization), refused.error,
+            "an EXL3 quantization was accepted with " + refused.quantization);
   // compressed-tensors, as unsloth's NVFP4 releases state it: FP8 per channel
   // for the attention and GDN projections and the head, NVFP4 for the FFN and
   // the experts, the last layers' experts FP8; or every projection NVFP4 by
