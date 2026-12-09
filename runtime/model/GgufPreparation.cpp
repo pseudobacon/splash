@@ -3,6 +3,7 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/GgufRepack.h"
 #include "model/AffineQuant.hpp"
+#include "model/Exl3Rows.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
@@ -65,9 +66,10 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8
+  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Exl3
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
+  if (rows.exl3.trellis) return RowReader::Exl3;
   if (rows.safetensors.codes)
     return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
@@ -227,6 +229,53 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
     for (uint64_t group = 0; group < perRead * spanGroups; ++group)
       quantizeAffineGroup4(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
   }
+}
+
+// An EXL3 tensor's rows [start, start + count) as native af4g64 rows.
+//
+// model/Exl3Rows.hpp decodes the slab and requantizes it with the very
+// quantizeAffineGroup4 above, so EXL3 weights and a BF16 source's land in the
+// same blocks. The destination is af4g64 and nothing else: Exl3Rows encodes that
+// format alone, so a repack asking for another is refused here rather than
+// silently written as af4g64.
+//
+// `column` and `span` are destination native bytes, as float16Planes gives them
+// (model/GgufImage.cpp), so they are whole af4g64 groups and the element columns
+// they name are those groups times the format's 64.
+//
+// The slab is read whole, because a strip's rows are scattered across every
+// column tile of it and a partial read cannot serve one. That is one read per
+// tensor rather than one per strip in practice: writeGgufImage stages 32 MB and
+// asks for as many rows as fit, and a routed expert's rows fit in it whole.
+void readExl3Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
+                  uint8_t *to) {
+  const QuantFormat &format = kQuantFormats[exl3::kFormat];
+  if (gguf_format_of(rows.type) != exl3::kFormat)
+    throw GgufError("EXL3 weights load as af4g64, the format the int8-expert passes take: " + rows.name);
+  if (column % format.block_bytes || span == 0 || span % format.block_bytes)
+    throw GgufError("EXL3 weights are quantized into whole af4g64 groups: " + rows.name);
+
+  const gguf::Exl3Source &source = rows.exl3;
+  if (!source.trellis || !source.suh || !source.svh)
+    throw GgufError("an EXL3 tensor is missing a piece of its weights: " + rows.name);
+  if (source.rows != rows.rows)
+    throw GgufError(rows.name + ": its EXL3 source holds " + std::to_string(source.rows) + " rows, the repack " +
+                    std::to_string(rows.rows));
+  const uint64_t firstColumn = column / format.block_bytes * format.block_elements;
+  const uint64_t columns = span / format.block_bytes * format.block_elements;
+  if (firstColumn + columns > source.columns)
+    throw GgufError(rows.name + ": its column window runs past the tensor's " + std::to_string(source.columns));
+
+  std::vector<uint8_t> trellis(source.trellis->bytes), suh(source.suh->bytes), svh(source.svh->bytes);
+  source.trellis->read(0, trellis);
+  source.suh->read(0, suh);
+  source.svh->read(0, svh);
+
+  const exl3::Tensor tensor{reinterpret_cast<const int16_t *>(trellis.data()),
+                            reinterpret_cast<const uint16_t *>(suh.data()),
+                            reinterpret_cast<const uint16_t *>(svh.data()), source.rows, source.columns,
+                            source.bits};
+  exl3::rowsToAf4g64(tensor, start, count, firstColumn, columns, to);
 }
 
 // The values of a block_q8_0.
@@ -531,6 +580,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::QuantizedBfloat16: quantizeRows(rows, start, run, column, span, out); break;
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
+  case RowReader::Exl3: readExl3Rows(rows, start, run, column, span, out); break;
   }
 }
 

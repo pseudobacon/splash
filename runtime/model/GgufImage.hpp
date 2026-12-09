@@ -96,6 +96,20 @@ struct SafetensorsSource {
   IntegerLayout layout = IntegerLayout::Rows;
   uint64_t group = 0;
 };
+// An EXL3 tensor's packed pieces (model/Exl3Rows.hpp decodes them). Its weights
+// are trellis-packed and scaled rank-1, and a row's weights are scattered
+// across every column tile of the slab, so -- unlike every other source here --
+// they cannot be read as rows at an offset. The geometry is stated rather than
+// derived from rowBytes, which names the destination's native rows, not the
+// source's.
+struct Exl3Source {
+  const SourceTensor *trellis = nullptr;  // [columns/16, rows/16, 16*bits] int16
+  const SourceTensor *suh = nullptr;      // [columns] float16, one scale per input column
+  const SourceTensor *svh = nullptr;      // [rows] float16, one scale per output row
+  uint32_t rows = 0;                      // N
+  uint32_t columns = 0;                   // K
+  uint32_t bits = 0;                      // the trellis's bits per weight
+};
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.
 [[nodiscard]] constexpr bool safetensorsFormat(uint32_t format) {
@@ -165,6 +179,7 @@ struct TensorRows {
   uint32_t float16Type = 0;
   uint64_t float16RowBytes = 0;
   uint64_t float8RowBytes = 0;
+  Exl3Source exl3{};
   uint64_t first = 0; // the source row of image row 0
   uint32_t windows = 1;
   uint32_t window = 0;
