@@ -200,24 +200,34 @@ inline void rotateTile128(float *tile, uint32_t leading) noexcept {
 // [nt*16, nt*16+16). Reading the two dimensions the other way round runs off
 // the end of the slab on any tensor that is not square.
 //
+// The rotated-basis weights of rows [rowBegin, rowEnd) over all of a tensor's
+// columns, into `out` of (rowEnd - rowBegin) * columns.
+//
+// A row range exists because the loader reads a weight a strip of rows at a
+// time and the slab does not store rows together: tile (kt, nt) sits at
+// kt * (rows/16) + nt, so one row's weights are scattered across every column
+// tile. Decoding a strip therefore reads whole tiles, and a strip must be a
+// whole number of 16-row tiles for the tiles to land where they belong.
+//
 // The pointers are typed rather than void because the slab and the two scales
 // are three different integer widths of the same 16 bits, and a caller that
 // widened a scale before passing it would otherwise compile and decode noise.
-[[nodiscard]] inline std::vector<float> decodeRotated(const int16_t *trellis, uint32_t rows, uint32_t columns,
-                                                      uint32_t bits) {
+inline void decodeRotatedRows(const int16_t *trellis, uint32_t rows, uint32_t columns, uint32_t bits,
+                              uint32_t rowBegin, uint32_t rowEnd, float *out) {
   if (rows % 16 || columns % 16) throw std::invalid_argument("an EXL3 tensor's sides must be whole 16x16 tiles");
   if (bits < 1 || bits > 8) throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8");
+  if (rowBegin % 16 || rowEnd % 16 || rowEnd > rows || rowBegin > rowEnd)
+    throw std::invalid_argument("an EXL3 row range must be whole 16x16 tiles inside the tensor");
   const uint32_t columnTiles = columns / 16, rowTiles = rows / 16;
   const uint32_t tileWords = 16 * bits;  // uint16 per tile
   const uint16_t *slab = reinterpret_cast<const uint16_t *>(trellis);
 
-  std::vector<float> out(size_t(rows) * columns, 0.0f);
   const std::vector<uint32_t> &perm = tensorCorePerm();
   std::vector<uint16_t> states(256);
   std::vector<float> tile(256);
 
   for (uint32_t kt = 0; kt < columnTiles; ++kt) {
-    for (uint32_t nt = 0; nt < rowTiles; ++nt) {
+    for (uint32_t nt = rowBegin / 16; nt < rowEnd / 16; ++nt) {
       const uint16_t *words = slab + (size_t(kt) * rowTiles + nt) * tileWords;
       unpackTile(words, bits, states.data());
       for (uint32_t p = 0; p < 256; ++p) tile[perm[p]] = decodeMul1(states[p]);
@@ -226,9 +236,15 @@ inline void rotateTile128(float *tile, uint32_t leading) noexcept {
       // [K/16, N/16] says which tile, and inside a tile the trellis's row is K.
       for (uint32_t a = 0; a < 16; ++a)
         for (uint32_t b = 0; b < 16; ++b)
-          out[(size_t(nt * 16 + b)) * columns + kt * 16 + a] = tile[a * 16 + b];
+          out[(size_t(nt * 16 + b - rowBegin)) * columns + kt * 16 + a] = tile[a * 16 + b];
     }
   }
+}
+
+[[nodiscard]] inline std::vector<float> decodeRotated(const int16_t *trellis, uint32_t rows, uint32_t columns,
+                                                      uint32_t bits) {
+  std::vector<float> out(size_t(rows) * columns, 0.0f);
+  decodeRotatedRows(trellis, rows, columns, bits, 0, rows, out.data());
   return out;
 }
 
@@ -237,33 +253,37 @@ inline void rotateTile128(float *tile, uint32_t leading) noexcept {
 //
 // `rotated` is decodeRotated's output, [rows, columns]. suh runs along columns
 // (K) and svh along rows (N).
-[[nodiscard]] inline std::vector<float> reconstruct(const std::vector<float> &rotated, uint32_t rows,
-                                                    uint32_t columns, const float *suh, const float *svh) {
-  if (rotated.size() != size_t(rows) * columns) throw std::invalid_argument("the rotated matrix's size is wrong");
+// Rotates and scales a matrix in place: each 128x128 tile on both sides by
+// H128/sqrt(128), then the row's own scale and each column's. `svhAt` is the
+// scale of `out`'s first row, so a strip of a tensor's rows passes its own
+// offset rather than the tensor's whole scale vector.
+inline void reconstructRows(float *out, uint32_t rows, uint32_t columns, const float *suh, const float *svhAt) {
   if (rows % 128 || columns % 128)
     throw std::invalid_argument("EXL3's Hadamard tiles are 128x128, so both sides must be whole tiles");
-
-  std::vector<float> out = rotated;
-  // rotateTile128 takes a leading, so a tile is rotated where it lies rather
-  // than copied into a 128x128 scratch: 64 KB off the stack of whichever thread
-  // loads, and one less pass over the matrix.
   for (uint32_t rowBlock = 0; rowBlock < rows; rowBlock += 128) {
     for (uint32_t colBlock = 0; colBlock < columns; colBlock += 128) {
-      float *tile = out.data() + (size_t(rowBlock + 0)) * columns + colBlock;
+      float *tile = out + (size_t(rowBlock + 0)) * columns + colBlock;
       rotateTile128(tile, columns);
       // Both sides were rotated, so the tile carries r_scale squared, and each
       // row carries its own scale.
       for (uint32_t r = 0; r < 128; ++r) {
         float *row = tile + (size_t)r * columns;
-        const float scale = svh[rowBlock + r] * kTileScale;
+        const float scale = svhAt[rowBlock + r] * kTileScale;
         for (uint32_t c = 0; c < 128; ++c) row[c] *= scale;
       }
     }
   }
   for (uint32_t r = 0; r < rows; ++r) {
-    float *row = out.data() + size_t(r) * columns;
+    float *row = out + (size_t)r * columns;
     for (uint32_t c = 0; c < columns; ++c) row[c] *= suh[c];
   }
+}
+
+[[nodiscard]] inline std::vector<float> reconstruct(const std::vector<float> &rotated, uint32_t rows,
+                                                    uint32_t columns, const float *suh, const float *svh) {
+  if (rotated.size() != size_t(rows) * columns) throw std::invalid_argument("the rotated matrix's size is wrong");
+  std::vector<float> out = rotated;
+  reconstructRows(out.data(), rows, columns, suh, svh);
   return out;
 }
 

@@ -133,6 +133,9 @@ MLX_QUANTIZATION_FIXTURE := dev/tests/fixtures/mlx-quantization/fixture.json
 # model/Exl3Codec.hpp is checked against something already known right. Written
 # by the reference implementation's own exporter; regenerate, never edit.
 EXL3_CODEC_FIXTURE := dev/tests/fixtures/exl3-codec.bin
+# The same checkpoint's packed tensors beside the native af4g64 rows the
+# reference produces from them, for model/Exl3Rows.hpp's parity.
+EXL3_ROWS_FIXTURE := dev/tests/fixtures/exl3-rows.bin
 # An MLX config.json and a DFlash2 draft config built like each family's.
 MODEL_CONFIGS := dev/tests/fixtures/model-configs
 TEST_KV_PAGE_CACHE_TEST := $(ENGINE_TEST_BUILD)/kv-page-cache
@@ -255,6 +258,7 @@ TEST_SSD_READERS := $(ENGINE_TEST_BUILD)/ssd-readers
 TEST_SLOT_RECYCLER := $(ENGINE_TEST_BUILD)/slot-recycler
 TEST_EXPERT_CHUNK_LAYOUT := $(ENGINE_TEST_BUILD)/expert-chunk-layout
 TEST_EXL3_CODEC := $(ENGINE_TEST_BUILD)/exl3-codec
+TEST_EXL3_ROWS := $(ENGINE_TEST_BUILD)/exl3-rows
 TEST_VERIFY_BUDGET := $(ENGINE_TEST_BUILD)/verify-budget
 TEST_LOOKUP_PROPOSALS := $(ENGINE_TEST_BUILD)/lookup-proposals
 TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
@@ -262,7 +266,7 @@ TEST_DISK_SPACE := $(ENGINE_TEST_BUILD)/disk-space
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
 TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_EXL3_CODEC) \
+	$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) $(TEST_EXL3_CODEC) $(TEST_EXL3_ROWS) \
 	$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_LEGACY_WEIGHT_CACHE) $(TEST_VISION_PREPARATION) $(TEST_SAFETENSORS_CHECKPOINT) $(TEST_WEIGHT_SOURCE) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_MODEL_CONFIGURATION) $(TEST_FAMILY_VALUES) \
 	$(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
@@ -448,7 +452,7 @@ $(TEST_WEIGHT_SOURCE) $(TEST_GGUF_FILE) $(TEST_MEMORY_TEST) $(TEST_KV_PAGE_CACHE
 		$(TEST_MEMORY_AUDIT_TEST) $(TEST_MEMORY_GOVERNOR_TEST) $(TEST_MEMORY_LEDGER) $(TEST_STATUS_TEST) \
 		$(TEST_JSON_WRITER) \
 		$(TEST_Q8_CPU_TEST) $(TEST_SLOT_FILE) $(TEST_SPARSE_ROW_STORE) $(TEST_SSD_READERS) $(TEST_SLOT_RECYCLER) \
-		$(TEST_EXL3_CODEC) \
+		$(TEST_EXL3_CODEC) $(TEST_EXL3_ROWS) \
 		$(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_VERIFY_BUDGET) $(TEST_LOOKUP_PROPOSALS) \
 		$(TEST_CACHE_DIRECTORY) $(TEST_DISK_SPACE) $(TEST_KV_SLOT_FORMAT) $(TEST_KV_PAGE_TIER_HOST) \
 		$(TEST_LEGACY_WEIGHT_CACHE) $(TEST_PERSISTENT_CACHE) $(TEST_ENGINE_CACHE_TEST) $(TEST_CACHE_PROPERTY) \
@@ -753,6 +757,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SSD_READERS)
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_RECYCLER)
 	$(ENGINE_CPU_STEP) $(TEST_EXL3_CODEC) $(EXL3_CODEC_FIXTURE)
+	$(ENGINE_CPU_STEP) $(TEST_EXL3_ROWS) $(EXL3_ROWS_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
 	$(ENGINE_CPU_STEP) $(TEST_LOOKUP_PROPOSALS) dev/tests/engine/lookup_replay_fixture.txt
@@ -999,6 +1004,7 @@ $(TEST_SLOT_RECYCLER) $(TEST_SLOT_RECYCLER_ASAN) $(TEST_SLOT_RECYCLER_TSAN): \
 # fixture is a recipe argument rather than a prerequisite, as the other
 # fixture-taking suites' are: TEST_INPUTS would hand a .bin to the linker.
 $(TEST_EXL3_CODEC): dev/tests/engine/exl3_codec_test.cpp
+$(TEST_EXL3_ROWS): dev/tests/engine/exl3_rows_test.cpp
 $(TEST_PERSISTENT_CACHE) $(TEST_PERSISTENT_CACHE_ASAN) $(TEST_PERSISTENT_CACHE_TSAN): \
 		$(CACHE_SOURCES) runtime/engine/MemoryLedger.cpp runtime/model/SlotFile.cpp \
 		dev/tests/engine/persistent_cache_test.cpp
