@@ -1,0 +1,330 @@
+#pragma once
+
+// The EXL3 weight format, decoded to the original-basis weights.
+//
+// EXL3 is ExLlamaV3's serialized quantization: a trellis-packed tensor whose
+// weights are read back through a procedural codebook, with the scales held
+// apart and the whole matrix carried in a Hadamard-rotated basis. Splash reads
+// one as a weight *source*: this decodes a tensor to dense weights, and the
+// caller requantizes them into the native format the images hold.
+//
+// Everything here is written from ExLlamaV3's own MIT-licensed source
+// (turboderp-org/exllamav3 at ca5270c4b842876ddbe9a28594fbb6eac516cdf2, the
+// revision mlxl3 pinned during its own port), not from any GPL code:
+//
+//   exllamav3/exllamav3_ext/quant/exl3_dq.cuh   the funnel-shift state unpack
+//   exllamav3/exllamav3_ext/quant/codebook.cuh  decode_3inst<2>, the mul1 codebook
+//   exllamav3/modules/quant/exl3_lib/quantize.py   tensor_core_perm, the tile order
+//   exllamav3/modules/quant/exl3_lib/ngram_codec.py  the tail-biting ring
+//   exllamav3/exllamav3_ext/quant/reconstruct.cu  "emits W = diag(suh) . H128 .
+//     W_hat . H128 . diag(svh) (per 128x128 tile, 1/sqrt(128) per side), i.e.
+//     the ORIGINAL-basis weights"
+//
+// The layout this reads, measured on the checkpoint it was written for
+// (Qwen4-35B-A3B-exl3-4.17bpw) and confirmed on both tensor orientations:
+//
+//   trellis  [K/16, N/16, 16*bits]  int16, one 16x16 tile per entry
+//   suh      [K]  float16, the per-input-column scale
+//   svh      [N]  float16, the per-output-row scale
+//   mul1     scalar int32, the codebook's marker; every quantized tensor of
+//            that checkpoint carries one, so mul1 is the only codebook here
+//
+// and, per 128x128 tile, with A = H128/sqrt(128):
+//
+//   W = (A . W_hat . A) * svh[:, row] * suh[None, column]
+//
+// suh runs along K and svh along N; their lengths say so, and the other
+// assignment is not even dimensionally possible on a non-square tensor.
+//
+// One tensor in a checkpoint does not follow this: the token table. Its rows
+// are rings of 256 positions in exllamav3's ngram_codec form, with the ring's
+// own float16 scale in the ring's first word, a Hadamard over the ring, and a
+// table of signs. decodeEmbedRow reads those.
+
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace splash::model::exl3 {
+
+// The mul1 codebook's multiplier and its two float16 constants, as
+// codebook.cuh's decode_3inst<2> holds them.
+inline constexpr uint32_t kMul1Multiplier = 0x83DCD12Du;
+inline constexpr uint32_t kMul1Accumulator = 0x6400u;  // 1024.0 .. 2047.0
+inline constexpr uint16_t kMul1ScaleBits = 0x1EEEu;    // 0.006762
+inline constexpr uint16_t kMul1BiasBits = 0xC931u;     // -10.383
+
+// 1/sqrt(128), reconstruct.cu's r_scale, which it applies on EACH side of a
+// tile. A tile therefore carries it squared: 1/128.
+inline constexpr float kHadamardScale = 0.08838834764831845f;
+inline constexpr float kTileScale = kHadamardScale * kHadamardScale;
+
+// ---------------------------------------------------------------------------
+// float16
+// ---------------------------------------------------------------------------
+
+// The float a float16's bits hold. EXL3's scales and the codebook's result are
+// both float16, so the codec reads and rounds in it rather than in a wider
+// type; _Float16 is what runtime/ane/Program.hpp already carries constants in.
+[[nodiscard]] inline float fromHalf(uint16_t bits) noexcept {
+  _Float16 value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return float(value);
+}
+
+// value as a float16, ties to even as the hardware rounds. The codebook's
+// result and every scale it multiplies are float16, so this rounding is part
+// of the format rather than an optimization: decoding in float and rounding
+// once at the end does not reproduce a checkpoint.
+[[nodiscard]] inline float toHalf(float value) noexcept {
+  _Float16 rounded = _Float16(value);
+  return float(rounded);
+}
+
+// decode_3inst<2>: the state's 16 bits through the multiplier, a byte sum with
+// an accumulator, and one fused multiply-add in float16.
+[[nodiscard]] inline float decodeMul1(uint16_t state) noexcept {
+  const uint32_t product = uint32_t(state) * kMul1Multiplier;
+  const uint32_t sum = (product & 0xFFu) + ((product >> 8) & 0xFFu) + ((product >> 16) & 0xFFu) +
+                       ((product >> 24) & 0xFFu) + kMul1Accumulator;
+  const float value = fromHalf(uint16_t(sum));
+  return toHalf(value * fromHalf(kMul1ScaleBits) + fromHalf(kMul1BiasBits));
+}
+
+// ---------------------------------------------------------------------------
+// the tile permutation
+// ---------------------------------------------------------------------------
+
+// quantize.py's tensor_core_perm: for each of a tile's 256 packed positions,
+// the row-major index it belongs to. A tile's positions are read in the lane
+// order the encoder's tensor-core layout uses, so the decoder scatters them.
+[[nodiscard]] inline const std::vector<uint32_t> &tensorCorePerm() noexcept {
+  static const std::vector<uint32_t> permutation = [] {
+    std::vector<uint32_t> perm(256);
+    for (uint32_t t = 0; t < 32; ++t) {
+      const uint32_t r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
+      const uint32_t c0 = t / 4, c1 = c0 + 8;
+      perm[t * 8 + 0] = r0 * 16 + c0;
+      perm[t * 8 + 1] = r1 * 16 + c0;
+      perm[t * 8 + 2] = r2 * 16 + c0;
+      perm[t * 8 + 3] = r3 * 16 + c0;
+      perm[t * 8 + 4] = r0 * 16 + c1;
+      perm[t * 8 + 5] = r1 * 16 + c1;
+      perm[t * 8 + 6] = r2 * 16 + c1;
+      perm[t * 8 + 7] = r3 * 16 + c1;
+    }
+    return perm;
+  }();
+  return permutation;
+}
+
+// ---------------------------------------------------------------------------
+// the state unpack (exl3_dq.cuh)
+// ---------------------------------------------------------------------------
+
+// One tile's 256 packed words as its 256 raw states.
+//
+// dq<bits,cb>'s, for position t of a ring of 256:
+//
+//   b0 = t*bits + bits - 16 + 256*bits ; b1 = b0 + 16
+//   i0 = b0/32 ; i1 = (b1-1)/32 ; s0 = (i1+1)*32 - b1
+//   a = words[i0 % (bits*256/32)] ; b = words[i1 % (bits*256/32)]
+//   state = funnelshift_r(b, a, s0) & 0xffff
+//
+// The ring is bits*8 uint32 words -- 256 positions at `bits` each -- and it
+// wraps, which is what the modulo is for. A shift of 32 brings the high word
+// down whole, so the pair is merged into 64 bits first.
+inline void unpackTile(const uint16_t *tile, uint32_t bits, uint16_t *states) {
+  const uint32_t wordsPerRing = bits * 8;  // bits*256/32
+  // decodeRotated refuses a width outside 1..8, which is what keeps this bound.
+  if (bits < 1 || bits > 8) throw std::invalid_argument("an EXL3 tile is 1 to 8 bits wide");
+  uint32_t words[64];
+  for (uint32_t i = 0; i < wordsPerRing; ++i) {
+    const uint16_t low = tile[2 * i], high = tile[2 * i + 1];
+    words[i] = uint32_t(low) | (uint32_t(high) << 16);  // little-endian, as stored
+  }
+  for (uint32_t t = 0; t < 256; ++t) {
+    const uint32_t b0 = t * bits + bits - 16 + 256 * bits;
+    const uint32_t b1 = b0 + 16;
+    const uint32_t i0 = b0 / 32, i1 = (b1 - 1) / 32;
+    const uint32_t shift = (i1 + 1) * 32 - b1;
+    const uint64_t merged = (uint64_t(words[i0 % wordsPerRing]) << 32) | uint64_t(words[i1 % wordsPerRing]);
+    states[t] = uint16_t((merged >> shift) & 0xFFFFu);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// the Hadamard
+// ---------------------------------------------------------------------------
+
+// The natural-order Sylvester butterfly, in place over n values: H[i][j] =
+// (-1)^popcount(i and j), which is what reconstruct.cu's "natural-order
+// Sylvester butterfly (symmetric, so column-then-row order is H W H)" reuses.
+// H H^T = n I, so scaling by 1/sqrt(n) each side makes A an involution.
+inline void hadamardInPlace(float *values, uint32_t n) noexcept {
+  for (uint32_t stride = 1; stride < n; stride <<= 1) {
+    for (uint32_t block = 0; block < n; block += stride << 1) {
+      for (uint32_t i = block; i < block + stride; ++i) {
+        const float a = values[i], b = values[i + stride];
+        values[i] = a + b;
+        values[i + stride] = a - b;
+      }
+    }
+  }
+}
+
+// A 128x128 tile of a matrix, both sides rotated: A . tile . A, A = H128/r.
+// rows and columns are the tile's own 128, so the caller passes a strip of
+// whole 128-row blocks and a whole 128-column window.
+inline void rotateTile128(float *tile, uint32_t leading) noexcept {
+  for (uint32_t row = 0; row < 128; ++row) hadamardInPlace(tile + row * leading, 128);
+  float column[128];
+  for (uint32_t col = 0; col < 128; ++col) {
+    for (uint32_t row = 0; row < 128; ++row) column[row] = tile[row * leading + col];
+    hadamardInPlace(column, 128);
+    for (uint32_t row = 0; row < 128; ++row) tile[row * leading + col] = column[row];
+  }
+}
+
+// ---------------------------------------------------------------------------
+// the reconstruction
+// ---------------------------------------------------------------------------
+
+struct TensorLayout {
+  uint32_t rows = 0;     // N
+  uint32_t columns = 0;  // K
+  uint32_t bits = 0;     // 4, 5, 6 or 8 here
+};
+
+// The rotated-basis matrix of a trellis tensor, [N, K].
+//
+// `trellis` is the checkpoint's slab in its own order, [K/16, N/16, 16*bits]
+// int16: its first dimension counts the tensor's COLUMNS, so tile (kt, nt) sits
+// at kt * (N/16) + nt and lands at columns [kt*16, kt*16+16), rows
+// [nt*16, nt*16+16). Reading the two dimensions the other way round runs off
+// the end of the slab on any tensor that is not square.
+[[nodiscard]] inline std::vector<float> decodeRotated(const void *trellis, uint32_t rows, uint32_t columns,
+                                                      uint32_t bits) {
+  if (rows % 16 || columns % 16) throw std::invalid_argument("an EXL3 tensor's sides must be whole 16x16 tiles");
+  if (bits < 1 || bits > 8) throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8");
+  const uint32_t columnTiles = columns / 16, rowTiles = rows / 16;
+  const uint32_t tileWords = 16 * bits;  // uint16 per tile
+  const int16_t *slab = static_cast<const int16_t *>(trellis);
+
+  std::vector<float> out(size_t(rows) * columns, 0.0f);
+  const std::vector<uint32_t> &perm = tensorCorePerm();
+  std::vector<uint16_t> states(256);
+  std::vector<float> tile(256);
+
+  for (uint32_t kt = 0; kt < columnTiles; ++kt) {
+    for (uint32_t nt = 0; nt < rowTiles; ++nt) {
+      const uint16_t *words = reinterpret_cast<const uint16_t *>(slab + (size_t(kt) * rowTiles + nt) * tileWords);
+      unpackTile(words, bits, states.data());
+      for (uint32_t p = 0; p < 256; ++p) tile[perm[p]] = decodeMul1(states[p]);
+      // A tile's own first index runs along the tensor's COLUMNS and its second
+      // along its ROWS, the reverse of how the slab is ordered: the slab's
+      // [K/16, N/16] says which tile, and inside a tile the trellis's row is K.
+      for (uint32_t a = 0; a < 16; ++a)
+        for (uint32_t b = 0; b < 16; ++b)
+          out[(size_t(nt * 16 + b)) * columns + kt * 16 + a] = tile[a * 16 + b];
+    }
+  }
+  return out;
+}
+
+// The original-basis weights of a tensor: its rotated matrix, both sides
+// rotated per 128x128 tile, then the two scale vectors applied.
+//
+// `rotated` is decodeRotated's output, [rows, columns]. suh runs along columns
+// (K) and svh along rows (N).
+[[nodiscard]] inline std::vector<float> reconstruct(const std::vector<float> &rotated, uint32_t rows,
+                                                    uint32_t columns, const float *suh, const float *svh) {
+  if (rotated.size() != size_t(rows) * columns) throw std::invalid_argument("the rotated matrix's size is wrong");
+  if (rows % 128 || columns % 128)
+    throw std::invalid_argument("EXL3's Hadamard tiles are 128x128, so both sides must be whole tiles");
+
+  std::vector<float> out = rotated;
+  float tile[128 * 128];
+  for (uint32_t rowBlock = 0; rowBlock < rows; rowBlock += 128) {
+    for (uint32_t colBlock = 0; colBlock < columns; colBlock += 128) {
+      for (uint32_t r = 0; r < 128; ++r)
+        std::memcpy(tile + r * 128, out.data() + (size_t(rowBlock + r)) * columns + colBlock, 128 * sizeof(float));
+      rotateTile128(tile, 128);
+      // The rotated tile is what goes back, carrying r_scale squared (both
+      // sides were rotated) and the row's own scale.
+      for (uint32_t r = 0; r < 128; ++r) {
+        float *row = out.data() + (size_t(rowBlock + r)) * columns + colBlock;
+        const float scale = svh[rowBlock + r] * kTileScale;
+        for (uint32_t c = 0; c < 128; ++c) row[c] = tile[r * 128 + c] * scale;
+      }
+    }
+  }
+  for (uint32_t r = 0; r < rows; ++r) {
+    float *row = out.data() + size_t(r) * columns;
+    for (uint32_t c = 0; c < columns; ++c) row[c] *= suh[c];
+  }
+  return out;
+}
+
+// A tensor's weights, trellis and both scales in, original basis out.
+[[nodiscard]] inline std::vector<float> decodeTensor(const void *trellis, uint32_t rows, uint32_t columns,
+                                                     uint32_t bits, const void *suhHalf, const void *svhHalf) {
+  const std::vector<float> rotated = decodeRotated(trellis, rows, columns, bits);
+  std::vector<float> suh(columns), svh(rows);
+  const uint16_t *su = static_cast<const uint16_t *>(suhHalf);
+  const uint16_t *sv = static_cast<const uint16_t *>(svhHalf);
+  for (uint32_t i = 0; i < columns; ++i) suh[i] = fromHalf(su[i]);
+  for (uint32_t i = 0; i < rows; ++i) svh[i] = fromHalf(sv[i]);
+  return reconstruct(rotated, rows, columns, suh.data(), svh.data());
+}
+
+// ---------------------------------------------------------------------------
+// the token table's rings (ngram_codec.py)
+// ---------------------------------------------------------------------------
+
+// One row of a trellis-quantized token table.
+//
+// ngram_codec's ring, at this checkpoint's row width of 256 and K of 6: a row
+// is `rings` rings of 256 positions, each ring 1 + 16*K uint16 words with the
+// ring's float16 scale in word 0. A position's 16-bit state is the ring's bits
+// ending at bit (i+1)*K - 1, taken mod the ring's 256*K -- tail-biting, which
+// is why the index wraps. Each decoded value is scaled by the ring's scale,
+// the ring is rotated by H256/sqrt(256), and the table of signs multiplies it.
+//
+// `row` is one vocabulary row's words, [rings * (1 + 16*K)]. signs is
+// [rings, 256]. out takes 256*rings values.
+inline void decodeEmbedRow(const uint16_t *row, uint32_t rings, const float *signs, float *out) {
+  constexpr uint32_t kRingDim = 256, kBits = 6;
+  constexpr uint32_t kWordsPerRing = 1 + kRingDim * kBits / 16;  // 97
+  uint16_t words[kRingDim * kBits / 16];
+  uint32_t stream[kRingDim * kBits];
+  uint16_t states[kRingDim];
+  float values[kRingDim];
+
+  for (uint32_t g = 0; g < rings; ++g) {
+    const uint16_t *ring = row + size_t(g) * kWordsPerRing;
+    const float scale = fromHalf(ring[0]);
+    for (uint32_t w = 0; w < kRingDim * kBits / 16; ++w) words[w] = ring[1 + w];
+    for (uint32_t w = 0; w < kRingDim * kBits / 16; ++w)
+      for (uint32_t b = 0; b < 16; ++b) stream[w * 16 + b] = (words[w] >> b) & 1u;
+
+    for (uint32_t i = 0; i < kRingDim; ++i) {
+      uint32_t state = 0;
+      for (uint32_t m = 0; m < 16; ++m) {
+        const uint32_t source = ((i + kRingDim - m / kBits) % kRingDim) * kBits + m % kBits;
+        state |= stream[source] << m;
+      }
+      states[i] = uint16_t(state);
+      values[i] = decodeMul1(states[i]) * scale;
+    }
+    hadamardInPlace(values, kRingDim);
+    const float rotation = 1.0f / 16.0f;  // sqrt(256)
+    for (uint32_t i = 0; i < kRingDim; ++i) out[size_t(g) * kRingDim + i] = values[i] * rotation * signs[size_t(g) * kRingDim + i];
+  }
+}
+
+} // namespace splash::model::exl3
