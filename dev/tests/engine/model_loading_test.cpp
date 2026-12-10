@@ -2212,6 +2212,146 @@ void testTrellisMetadata() {
             "a shard with no __metadata__ reported one anyway");
 }
 
+// An EXL3 checkpoint's PLE table: trellis shards rather than weights, and the
+// hash's buffers one component deeper under ngram_embedding. and named
+// differently -- head_offsets where MLX has ngram_heads_offsets.
+//
+// Eleven shards of eight rows, because shard_10 exists and a lexicographic order
+// would put it before shard_2 and scramble the table. Head boundaries at 21, 51
+// and 81 sit INSIDE shards 2, 6 and 10 rather than at their edges, so a reader
+// that used a shard-local row, or one head's bias for another's, reads different
+// bytes instead of accidentally agreeing.
+void testSyntheticExl3Ple(MetalBackend &backend, const std::filesystem::path &root) {
+    const Qwen4ExpLayout target = syntheticFlashNext();
+    constexpr uint32_t kShards = 11, kShardRows = 8, kRowDim = 64, kBits = 8;
+    // pleHeads() is (pleNgram - 1) * pleHeadsPerNgram = (3 - 1) * 2 = 4 here, and
+    // the sizes must sum to the shards' rows: 21 + 30 + 30 + 7 = 88 = 11 * 8.
+    const std::vector<int64_t> offsets{0, 21, 51, 81}, sizes{21, 30, 30, 7};
+    std::vector<SyntheticTensor> tensors = flashNextTensors(target);
+    tensors.erase(std::remove_if(tensors.begin(), tensors.end(),
+                                 [](const SyntheticTensor &tensor) {
+                                     return tensor.name.find("ple_embedding.") != std::string::npos;
+                                 }),
+                  tensors.end());
+
+    const std::string ple = "language_model.model.layers." + std::to_string(target.pleLayer) +
+                            ".ple.ple_embedding.ngram_embedding.";
+    std::uint32_t seed = 91;
+    const auto next = [&] { return (seed = seed * 1103515245u + 12345u) >> 16; };
+    // One row of the trellis: the ring's float16 scale in its first word, then
+    // 32 words of packed bits -- 1 + rowDim*bits/16 = 1 + 64*8/16 = 33 words.
+    const auto trellisRow = [&] {
+        std::vector<std::uint8_t> row;
+        const std::uint16_t scale = static_cast<std::uint16_t>(0x2E00 + (next() & 0x0100));
+        row.insert(row.end(), {static_cast<std::uint8_t>(scale & 0xFF), static_cast<std::uint8_t>(scale >> 8)});
+        for (uint32_t word = 0; word < kRowDim * kBits / 16; ++word) {
+            const std::uint16_t value = static_cast<std::uint16_t>(next());
+            row.insert(row.end(), {static_cast<std::uint8_t>(value & 0xFF), static_cast<std::uint8_t>(value >> 8)});
+        }
+        return row;
+    };
+    for (uint32_t shard = 0; shard < kShards; ++shard) {
+        std::vector<std::uint8_t> data;
+        for (uint32_t row = 0; row < kShardRows; ++row) {
+            const std::vector<std::uint8_t> one = trellisRow();
+            data.insert(data.end(), one.begin(), one.end());
+        }
+        tensors.push_back({ple + "shard_" + std::to_string(shard) + ".trellis", "I16",
+                           {kShardRows, kRowDim * kBits / 16 + 1}, std::move(data)});
+    }
+    // Four heads' biases, each distinct so one head's cannot stand in for another's.
+    std::vector<std::uint8_t> bias;
+    for (uint32_t head = 0; head < sizes.size(); ++head)
+        for (uint32_t i = 0; i < kRowDim; ++i) {
+            const std::uint16_t value = static_cast<std::uint16_t>(0x3000 + head * 0x0400 + (i & 0x00FF));
+            bias.insert(bias.end(), {static_cast<std::uint8_t>(value & 0xFF), static_cast<std::uint8_t>(value >> 8)});
+        }
+    tensors.push_back({ple + "head_bias", "F16", {sizes.size(), kRowDim}, std::move(bias)});
+    const auto ints = [&](const std::string &name, const std::vector<int64_t> &values) {
+        std::vector<std::uint8_t> data(values.size() * sizeof(int64_t));
+        std::memcpy(data.data(), values.data(), data.size());
+        tensors.push_back({ple + name, "I64", {values.size()}, std::move(data)});
+    };
+    ints("head_offsets", offsets);
+    ints("head_vocab_sizes", sizes);
+    ints("layer_multipliers", {1000003, 999983, 0});
+
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", tensors,
+                                      {{"format", "exl3_ngram_trellis"}, {"row_dim", std::to_string(kRowDim)},
+                                       {"K", std::to_string(kBits)}, {"version", "1"}});
+    splash::model::WeightImages images(backend, "sources");
+    splash::model::SafetensorsTargetLoader loaded(backend, images, root / "target",
+                                                  splash::model::safetensorsTargetPlan(target));
+    const splash::model::Qwen4ExpWeights weights =
+        splash::model::loadQwen4ExpWeights(backend, target, splash::model::QwenTargetFiles{std::ref(loaded)});
+    require(weights.pleTable.rows().formatId == GGUF_FMT_BF1664,
+            "an EXL3 PLE table did not plan as BF16_64, the format whose gather is BF16's and whose "
+            "128-column row survives the streamed path's integer column arithmetic");
+    // The plan's own shards, in the order the table will read them. A sum of rows
+    // is order-blind, so tableRows alone cannot tell numeric shard order from
+    // lexicographic -- and lexicographic would put shard_10 third, giving it the
+    // global rows shard_2 should have and every row past it the wrong head's bias.
+    // So the order and each shard's first global row are checked directly.
+    {
+        const splash::model::SafetensorsCheckpoint planned(root / "target");
+        const std::vector<splash::model::gguf::Image> images = splash::model::safetensors::planImages(
+            planned, target, splash::model::safetensors::normStorage(planned, target));
+        bool found = false;
+        // A table's shards are copies into its section, not a repack: the streamed
+        // path reads plan->copies and takes each one's source, which is where a
+        // shard's rows and its first global row live.
+        for (const splash::model::gguf::Image &image : images)
+            if (image.copies.size() == kShards) {
+                found = true;
+                for (uint32_t shard = 0; shard < kShards; ++shard) {
+                    const auto &source = image.copies[shard].source;
+                    require(source.exl3.globalRowBase == std::uint64_t(shard) * kShardRows,
+                            "shard " + std::to_string(shard) + " of an EXL3 PLE table does not start at its own "
+                            "global row; a lexicographic order would put shard_10 third");
+                    require(source.exl3.ngramOffsets != nullptr && source.exl3.ngramBias != nullptr,
+                            "an EXL3 PLE shard's rows carry no head buffers");
+                }
+            }
+        require(found, "no planned image holds the EXL3 PLE table's shards");
+    }
+    require(weights.pleHash.tableRows == kShards * kShardRows,
+            "an EXL3 PLE table's rows are not the sum of its shards'"
+ " rows");
+    require(weights.pleHash.headOffsets == std::vector<uint32_t>(offsets.begin(), offsets.end()) &&
+                weights.pleHash.headVocabularies == std::vector<uint32_t>(sizes.begin(), sizes.end()),
+            "an EXL3 PLE hash did not read the head buffers from under ngram_embedding.");
+    std::cout << "PASS exl3-ple: " << kShards << " trellis shards planned as BF16_64, "
+              << weights.pleHash.tableRows << " rows over " << sizes.size() << " heads\n";
+
+    // A checkpoint whose metadata disagrees with its trellis is refused rather than
+    // planned into noise: row_dim and K are the only place a ring's width and bits
+    // can be confirmed, so a mismatch has to stop here.
+    // The metadata, not the tensors: the trellis stays self-consistent, so what is
+    // wrong is the only thing that can confirm the ring's width. row_dim 128 against
+    // a 64-wide table is a checkpoint that does not describe itself.
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", tensors,
+                                      {{"format", "exl3_ngram_trellis"}, {"row_dim", std::to_string(kRowDim * 2)},
+                                       {"K", std::to_string(kBits)}, {"version", "1"}});
+    bool refused = false;
+    std::string why;
+    try {
+        // The plan is built while the loader is constructed, so the whole of it has
+        // to be inside the try: catching only the load would miss the refusal.
+        splash::model::WeightImages wrongImages(backend, "sources-wrong");
+        splash::model::SafetensorsTargetLoader wrongLoader(backend, wrongImages, root / "target",
+                                                           splash::model::safetensorsTargetPlan(target));
+        static_cast<void>(splash::model::loadQwen4ExpWeights(
+            backend, target, splash::model::QwenTargetFiles{std::ref(wrongLoader)}));
+    } catch (const std::exception &error) {
+        refused = true;
+        why = error.what();
+    }
+    require(why.find("row_dim") != std::string::npos,
+            "a trellis that disagrees with its metadata was refused, but not for the reason: " + why);
+    require(refused, "a trellis whose shape disagrees with __metadata__ was planned rather than refused");
+    std::cout << "PASS exl3-ple: a trellis that disagrees with its metadata is refused\n";
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -2230,6 +2370,7 @@ int main(int argc, const char *argv[]) {
         // Block images are repacked by the production library's kernel.
         MetalBackend production(argv[2]);
         testSyntheticModel(production, temporary.path() / "model");
+        testSyntheticExl3Ple(production, temporary.path() / "exl3-ple");
         testSyntheticBlockModel(production, temporary.path() / "block-model");
         testSyntheticBlockMoeModel(production, temporary.path() / "block-moe-model");
         testSyntheticFlintModel(production, temporary.path() / "flint-model");

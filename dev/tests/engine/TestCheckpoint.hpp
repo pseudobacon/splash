@@ -42,6 +42,12 @@ struct SyntheticTensor final {
 inline void writeSyntheticShard(const std::filesystem::path &path,
                                 const std::vector<SyntheticTensor> &tensors,
                                 const std::map<std::string, std::string> &metadata = {}) {
+  // Whether the next entry is the first one. This cannot be inferred from the
+  // header's length: with a metadata block the header is already long before the
+  // first tensor, and a comma before it as well as the one closing the metadata
+  // would make the JSON invalid -- which is how a fixture with metadata and any
+  // tensor at all failed to parse.
+  bool first = true;
   std::string header = "{";
   if (!metadata.empty()) {
     header += R"("__metadata__":{)";
@@ -49,7 +55,8 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
       if (header.back() != '{') header += ",";
       header += "\"" + key + "\":\"" + value + "\"";
     }
-    header += "},";
+    header += "}";
+    first = false;
   }
   uint64_t offset = 0;
   std::vector<uint64_t> offsets;
@@ -64,7 +71,9 @@ inline void writeSyntheticShard(const std::filesystem::path &path,
       shape += (shape.empty() ? "" : ",") + std::to_string(dimension);
     }
     require(tensor.data.empty() || tensor.data.size() == bytes, "synthetic tensor data does not fill its shape");
-    header += (header.size() > 1 ? ",\"" : "\"") + tensor.name + R"(":{"dtype":")" + tensor.dtype +
+    if (!first) header += ",";
+    first = false;
+    header += "\"" + tensor.name + R"(":{"dtype":")" + tensor.dtype +
               R"(","shape":[)" + shape + R"(],"data_offsets":[)" + std::to_string(offset) + "," +
               std::to_string(offset + bytes) + "]}";
     offsets.push_back(offset);

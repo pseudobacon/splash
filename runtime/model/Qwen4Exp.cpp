@@ -142,18 +142,32 @@ Qwen4PleHash readPleHash(const GgufFile &file, const Qwen4ExpLayout &layout) {
 Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4ExpLayout &layout) {
   const std::string embedding = safetensors::layerPrefix(safetensors::moduleNames(checkpoint), layout.pleLayer) +
                                 "ple.ple_embedding.";
+  // The hash's buffers sit directly under the embedding in an MLX checkpoint and one
+  // component deeper in an EXL3 one, under ngram_embedding., which also names them
+  // differently: head_offsets where MLX has ngram_heads_offsets. Reading an EXL3
+  // checkpoint's by the MLX names misses all three buffers, and the failure is a
+  // missing tensor rather than a wrong value, so it is loud -- but it means an EXL3
+  // table that plans perfectly still cannot load.
+  const bool exl3 = checkpoint.find(embedding + "ngram_embedding.head_offsets") != nullptr;
+  const std::string buffers = exl3 ? embedding + "ngram_embedding." : embedding;
+  const std::string offsetsName = exl3 ? "head_offsets" : "ngram_heads_offsets";
+  const std::string sizesName = exl3 ? "head_vocab_sizes" : "ngram_heads_vocab_sizes";
   const safetensors::PleTableModules table = safetensors::pleTableModules(checkpoint, layout.pleLayer);
   std::vector<uint64_t> moduleRows;
   uint64_t tableRows = 0;
   for (const std::string &module : table.modules) {
-    const SourceTensor &codes = checkpoint.require(module + ".weight");
-    moduleRows.push_back(codes.shape.empty() ? 0 : codes.shape.front());
+    // An EXL3 checkpoint stores its shards as trellis codes rather than weights.
+    // pleTableModules already accepts either; this is where the two were told apart.
+    const SourceTensor *codes = checkpoint.find(module + ".weight");
+    if (!codes) codes = checkpoint.find(module + ".trellis");
+    if (!codes) throw WeightStoreError("missing source tensor: " + module + ".weight");
+    moduleRows.push_back(codes->shape.empty() ? 0 : codes->shape.front());
     tableRows += moduleRows.back();
   }
   if (table.perHead && moduleRows.size() != layout.pleHeads())
     throw WeightStoreError("the checkpoint's PLE table holds " + std::to_string(moduleRows.size()) +
                            " heads' modules; the layout's hash has " + std::to_string(layout.pleHeads()));
-  if (table.perHead && !checkpoint.find(embedding + "layer_multipliers")) {
+  if (table.perHead && !checkpoint.find(buffers + "layer_multipliers")) {
     std::vector<uint64_t> offsets;
     uint64_t offset = 0;
     for (const uint64_t rows : moduleRows) {
@@ -163,9 +177,9 @@ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4Exp
     return checkedPleHash(layout, qwen4PleMultipliers(layout), offsets, moduleRows, tableRows);
   }
   const auto values = [&](const char *name, uint64_t count, double limit) {
-    const SourceTensor &tensor = checkpoint.require(embedding + name);
+    const SourceTensor &tensor = checkpoint.require(buffers + name);
     if (tensor.dtype != "I64" || tensor.shape != std::vector<uint64_t>{count})
-      throw WeightStoreError("source tensor type or shape does not match: " + embedding + name);
+      throw WeightStoreError("source tensor type or shape does not match: " + buffers + name);
     std::vector<int64_t> read(count);
     tensor.read(0, std::span(reinterpret_cast<uint8_t *>(read.data()), count * sizeof(int64_t)));
     std::vector<uint64_t> result;
@@ -175,12 +189,12 @@ Qwen4PleHash readPleHash(const SafetensorsCheckpoint &checkpoint, const Qwen4Exp
     }
     return result;
   };
-  const std::vector<uint64_t> sizes = values("ngram_heads_vocab_sizes", layout.pleHeads(), kHeadValueLimit);
+  const std::vector<uint64_t> sizes = values(sizesName.c_str(), layout.pleHeads(), kHeadValueLimit);
   // A head's module holds the head's rows, which its buffer states.
   if (table.perHead && sizes != moduleRows)
     throw WeightStoreError("the checkpoint's PLE heads' modules do not hold the rows its hash states");
   return checkedPleHash(layout, values("layer_multipliers", layout.pleNgram, kMultiplierLimit),
-                        values("ngram_heads_offsets", layout.pleHeads(), kHeadValueLimit), sizes, tableRows);
+                        values(offsetsName.c_str(), layout.pleHeads(), kHeadValueLimit), sizes, tableRows);
 }
 
 Qwen4PleHash readPleHash(const GgufTargetLoader &gguf, const Qwen4ExpLayout &layout) {
