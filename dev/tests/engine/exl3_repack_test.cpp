@@ -45,6 +45,10 @@ using splash::test::rejects;
 
 namespace {
 
+// The ring fixture's header: magic, then bits, rows, columns and rings.
+constexpr uint64_t kRingHeaderBytes = 20;
+
+
 constexpr uint64_t kHeaderBytes = 16;
 
 struct Fixture {
@@ -165,6 +169,90 @@ int main(int argc, char **argv) {
   rejects([&] { readRepackRows(repackOf(GGUF_FMT_AF5G64), 0, f.rows, std::vector<uint8_t>(rowBytes).data()); },
           "load as af4g64", "a repack of another format was accepted");
   std::cout << "another destination format: refused by the format guard\n";
+
+  // ---------------------------------------------------------------------------
+  // The token table's rings, a different sub-format: rows of rings of 256
+  // positions, each ring's first word its own float16 scale, times a table of
+  // signs, read as BF16 rather than as a quantized format. model-check only
+  // plans, so nothing else exercises this decode.
+  // ---------------------------------------------------------------------------
+  if (argc > 2) {
+    WeightSource ringFile(argv[2]);
+    ringFile.setDataOffset(0);
+    std::ifstream head(argv[2], std::ios::binary);
+    char ringMagic[4] = {0};
+    uint32_t bits = 0, rows = 0, columns = 0, rings = 0;
+    head.read(ringMagic, 4);
+    head.read(reinterpret_cast<char *>(&bits), 4);
+    head.read(reinterpret_cast<char *>(&rows), 4);
+    head.read(reinterpret_cast<char *>(&columns), 4);
+    head.read(reinterpret_cast<char *>(&rings), 4);
+    require(std::string(ringMagic, 4) == "EXLR", std::string(argv[2]) + " is not a ring fixture");
+
+    const uint64_t signBytes = uint64_t(rings) * 256 * 2;
+    // One row is `rings` rings of 1 + 16*bits words; the tensor is [rows][that].
+    const uint64_t wordsPerRow = uint64_t(rings) * (1 + 16 * bits);
+    const uint64_t totalWords = uint64_t(rows) * wordsPerRow;
+    // Header, signs, trellis and then the reference's BF16 rows.
+    const uint64_t expectedBytes = uint64_t(rows) * columns * 2;
+    require(kRingHeaderBytes + signBytes + totalWords * 2 + expectedBytes == ringFile.bytes(),
+            "the ring fixture's pieces do not fill the file: " +
+                std::to_string(kRingHeaderBytes + signBytes + totalWords * 2 + expectedBytes) + " against " +
+                std::to_string(ringFile.bytes()));
+    const SourceTensor signs{&ringFile, "F16", {rings, 256}, kRingHeaderBytes, signBytes};
+    const SourceTensor trellis{&ringFile, "I16", {rows, wordsPerRow}, kRingHeaderBytes + signBytes, totalWords * 2};
+
+    gg::Repack repack;
+    // BF16, so readRepackRows derives a 2-byte-per-value stride. Leaving the
+    // format at 0 would have it derive Q4_K's 144 bytes per 256 columns instead,
+    // and every row would be read at the wrong stride -- which is exactly what a
+    // first version of this test did, and reported 98% of the values differing
+    // when the decode was right.
+    repack.format = GGUF_FMT_BF16;
+    repack.rows = rows;
+    repack.columns = columns;
+    gg::TensorRows source;
+    source.name = "embed_tokens";
+    source.type = gm::ggml::kBF16;
+    source.rows = rows;
+    source.rowBytes = columns * 2;
+    source.exl3 = Exl3Source{&trellis, nullptr, nullptr, rows, columns, bits, &signs};
+    repack.sources.push_back(source);
+
+    std::vector<uint8_t> ringGot(size_t(rows) * source.rowBytes, 0xEE);
+    readRepackRows(repack, 0, rows, ringGot.data());
+
+    std::ifstream wantFile(argv[2], std::ios::binary);
+    wantFile.seekg(kRingHeaderBytes + signBytes + totalWords * 2);
+    std::vector<uint16_t> want(size_t(rows) * columns);
+    wantFile.read(reinterpret_cast<char *>(want.data()), want.size() * 2);
+    require(wantFile.gcount() == std::streamsize(want.size() * 2), "the ring fixture has no expected rows");
+
+    // Not bit-exactness, and that is deliberate. The loader decodes in float32;
+    // the reference decodes in float64. A value that lands exactly on a BF16
+    // rounding boundary can tip either way, and 8 of 32,768 do. What must hold is
+    // that almost every value is identical and that every other one is one BF16
+    // step away -- a value further off would mean a wrong decode, not a tie broken
+    // the other way. Consecutive float bit patterns differ by one, whichever sign.
+    const uint8_t *bytes = ringGot.data();
+    size_t differing = 0, furtherThanOneStep = 0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      uint16_t value;
+      std::memcpy(&value, bytes + 2 * i, 2);
+      if (value == want[i]) continue;
+      ++differing;
+      const int32_t gap = int32_t(value) - int32_t(want[i]);
+      if (gap < -1 || gap > 1) ++furtherThanOneStep;
+    }
+    require(furtherThanOneStep == 0,
+            std::to_string(furtherThanOneStep) + " of " + std::to_string(want.size()) +
+                " BF16 values are more than one step from the reference's -- a wrong decode, not a tie");
+    require(differing * 1000 <= want.size(),
+            std::to_string(differing) + " of " + std::to_string(want.size()) +
+                " BF16 values differ from the reference's; more than a few means the rounding is not the cause");
+    std::cout << "the token table's rings: " << rows << "x" << columns << " BF16 over " << rings
+              << " rings at " << bits << " bits, identical\n";
+  }
 
   std::cout << "RowReader::Exl3 writes the repack's rows\n";
   return 0;

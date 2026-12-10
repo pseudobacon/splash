@@ -109,6 +109,13 @@ struct Exl3Source {
   uint32_t rows = 0;                      // N
   uint32_t columns = 0;                   // K
   uint32_t bits = 0;                      // the trellis's bits per weight
+  // The token table's rings, which are a different sub-format and carry no
+  // suh or svh: its rows are `columns / 256` rings of 256 positions, each ring
+  // 1 + 16*bits words with the ring's own float16 scale in its first word, and
+  // `signs` [rings, 256] is what each ring's values are multiplied by. Added
+  // last so a source that has it says so by this being set rather than by suh
+  // being absent.
+  const SourceTensor *signs = nullptr;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.

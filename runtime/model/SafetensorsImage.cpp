@@ -775,8 +775,34 @@ private:
   // COLUMNS, and its last says the bits.
   //
   // The destination is af4g64, and Exl3Rows.hpp encodes that format alone.
+  // A ring-quantized token table's rows as BF16. Its trellis is [rows, rings *
+  // (1 + 16*bits)] rather than a tile grid, so its shape decides the bits.
+  std::optional<TensorRows> exl3RingRows(const std::string &module, const SourceTensor &signs,
+                                         const SourceTensor &trellis, uint64_t rows, uint64_t columns) const {
+    if (trellis.dtype != "I16" || trellis.shape.size() != 2 || trellis.shape[0] != rows || columns % 256)
+      throw WeightStoreError("an EXL3 table's trellis does not match its rows: " + module);
+    const uint32_t rings = uint32_t(columns / 256);
+    const uint64_t wordsPerRing = trellis.shape[1] / rings;
+    if (trellis.shape[1] % rings || wordsPerRing < 17 || (wordsPerRing - 1) % 16)
+      throw WeightStoreError("an EXL3 table's rings are not 1 + 16*bits words: " + module);
+    const uint32_t bits = uint32_t((wordsPerRing - 1) / 16);
+    require(module + ".signs", {"F16"}, {rings, 256});
+    TensorRows source;
+    source.name = module;
+    source.type = ggml::kBF16;
+    source.rows = rows;
+    source.rowBytes = columns * 2;
+    source.exl3 = gguf::Exl3Source{&trellis, nullptr, nullptr, uint32_t(rows), uint32_t(columns), bits, &signs};
+    return source;
+  }
+
   std::optional<TensorRows> exl3Rows(const std::string &module, const SourceTensor &trellis, uint64_t rows,
                                      uint64_t columns) const {
+    // The token table is a different sub-format and has no suh or svh: its rows
+    // are rings of 256 positions with a scale in each ring's first word, and a
+    // table of signs. It reads as BF16, what an unquantized table's image holds.
+    if (const SourceTensor *signs = checkpoint_.find(module + ".signs"))
+      return exl3RingRows(module, *signs, trellis, rows, columns);
     const SourceTensor &suh = require(module + ".suh", {"F16"}, {columns});
     const SourceTensor &svh = require(module + ".svh", {"F16"}, {rows});
     if (trellis.dtype != "I16" || trellis.shape.size() != 3 || columns % 128 || rows % 128 ||

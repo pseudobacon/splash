@@ -139,6 +139,8 @@ EXL3_ROWS_FIXTURE := dev/tests/fixtures/exl3-rows.bin
 # One expert's packed pieces as a raw file, for the test that drives
 # RowReader::Exl3 through readRepackRows.
 EXL3_REPACK_FIXTURE := dev/tests/fixtures/exl3-repack.bin
+# The token table's rings beside the BF16 rows the reference decodes from them.
+EXL3_RING_FIXTURE := dev/tests/fixtures/exl3-ring.bin
 # An MLX config.json and a DFlash2 draft config built like each family's.
 MODEL_CONFIGS := dev/tests/fixtures/model-configs
 TEST_KV_PAGE_CACHE_TEST := $(ENGINE_TEST_BUILD)/kv-page-cache
@@ -764,7 +766,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_RECYCLER)
 	$(ENGINE_CPU_STEP) $(TEST_EXL3_CODEC) $(EXL3_CODEC_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_EXL3_ROWS) $(EXL3_ROWS_FIXTURE)
-	$(ENGINE_CPU_STEP) $(TEST_EXL3_REPACK) $(EXL3_REPACK_FIXTURE)
+	$(ENGINE_CPU_STEP) $(TEST_EXL3_REPACK) $(EXL3_REPACK_FIXTURE) $(EXL3_RING_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_FLOAT_VALUES)
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)

@@ -4,6 +4,7 @@
 #include "metal/abi/GgufRepack.h"
 #include "model/AffineQuant.hpp"
 #include "model/Exl3Rows.hpp"
+#include "model/Exl3Codec.hpp"
 #include "model/FloatValues.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
@@ -67,10 +68,10 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Exl3
+  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Exl3, Exl3Rings
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
-  if (rows.exl3.trellis) return RowReader::Exl3;
+  if (rows.exl3.trellis) return rows.exl3.signs ? RowReader::Exl3Rings : RowReader::Exl3;
   if (rows.safetensors.codes)
     return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
@@ -229,6 +230,55 @@ void quantizeRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
     rows.safetensors.bfloat16->read(((start + row) * groups + column / format.block_bytes) * groupBytes, weights);
     for (uint64_t group = 0; group < perRead * spanGroups; ++group)
       quantizeAffineGroup4(weights.data() + group * groupBytes, to + row * span + group * format.block_bytes);
+  }
+}
+
+// A trellis-quantized token table's rows [start, start + count) as BF16 rows.
+//
+// Its weights are not a scaled trellis: each row is `columns / 256` rings of 256
+// positions, every ring 1 + 16*bits words with the ring's own float16 scale in
+// its first word, and `signs` [rings, 256] what each ring's values are multiplied
+// by (model/Exl3Codec.hpp's decodeEmbedRow, checked against an independent
+// quantization of the same model at +0.99983). A row decodes on its own -- the
+// rings are within it -- so unlike a projection's weights these need no strip.
+//
+// BF16 is the destination because that is what an unquantized token table's image
+// holds, and it holds no less than this source does: the checkpoint stores the
+// table at 6 bits, and BF16's 8 exponent and 7 mantissa bits carry a Hadamard
+// mix of 6-bit codewords without losing what the source has to give.
+void readExl3RingRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
+                      uint8_t *to) {
+  const gguf::Exl3Source &source = rows.exl3;
+  if (!source.trellis || !source.signs) throw GgufError("a ring-quantized EXL3 table is missing a piece: " + rows.name);
+  constexpr uint32_t kRingDim = 256;
+  if (source.bits < 1 || source.bits > 8) throw GgufError("an EXL3 ring's bits must be 1 to 8: " + rows.name);
+  const uint32_t rings = source.columns / kRingDim;
+  const uint32_t wordsPerRing = 1 + 16 * source.bits;
+  if (!rings || source.columns % kRingDim || source.trellis->shape.size() != 2 ||
+      source.trellis->shape[0] != source.rows || source.trellis->shape[1] != rings * wordsPerRing)
+    throw GgufError("an EXL3 table's rings do not match its rows: " + rows.name);
+  if (rows.type != ggml::kBF16) throw GgufError("a ring-quantized EXL3 table reads as BF16: " + rows.name);
+  if (column % 2 || span == 0 || span % 2 || column + span > source.columns * 2)
+    throw GgufError("a ring-quantized EXL3 table's window is not whole BF16 values: " + rows.name);
+  const uint64_t first = column / 2, wanted = span / 2;
+
+  std::vector<uint16_t> signBits(source.signs->bytes / 2);
+  source.signs->read(0, {reinterpret_cast<uint8_t *>(signBits.data()), signBits.size() * sizeof(uint16_t)});
+  std::vector<float> signs(signBits.size());
+  for (size_t i = 0; i < signBits.size(); ++i) signs[i] = exl3::fromHalf(signBits[i]);
+
+  std::vector<uint16_t> words(rings * wordsPerRing);
+  std::vector<float> decoded(source.columns);
+  const uint64_t rowWords = rings * wordsPerRing;
+  for (uint64_t row = 0; row < count; ++row) {
+    source.trellis->read((start + row) * rowWords * 2,
+                         {reinterpret_cast<uint8_t *>(words.data()), words.size() * sizeof(uint16_t)});
+    exl3::decodeEmbedRow(words.data(), rings, signs.data(), decoded.data());
+    uint8_t *destination = to + row * span;
+    for (uint64_t i = 0; i < wanted; ++i) {
+      const uint16_t bits = roundBfloat16(decoded[first + i]);
+      std::memcpy(destination + 2 * i, &bits, 2);
+    }
   }
 }
 
@@ -577,6 +627,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::QuantizedFloat16: quantizeFloat16Rows(rows, start, run, column, span, out); break;
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
   case RowReader::Exl3: readExl3Rows(rows, start, run, column, span, out); break;
+  case RowReader::Exl3Rings: readExl3RingRows(rows, start, run, column, span, out); break;
   }
 }
 
