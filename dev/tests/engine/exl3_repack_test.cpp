@@ -256,6 +256,48 @@ int main(int argc, char **argv) {
   }
 
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Which head a row belongs to. Pure, because it is the mapping that can be wrong
+  // with no shape disagreeing: one head's bias for another's decodes every affected
+  // row into a plausible number. The real checkpoint has 16 heads over 160,003,584
+  // rows and shards of 1,250,028, which do not divide it, so heads straddle shards
+  // and a shard-local row would silently pick the wrong head.
+  // ---------------------------------------------------------------------------
+  {
+    // Head 0 spans rows 0..10,000,017 and head 1 the next 10,000,018, mirroring
+    // Qwen4-35B-A3B's own head_offsets and head_vocab_sizes; the shard boundary at
+    // 1,250,028 falls inside head 0, which is the straddle that matters.
+    const std::uint64_t offsets[] = {0, 10000018};
+    const std::uint64_t sizes[] = {10000018, 150000000};
+    gm::exl3::NgramHead head{};
+    require(gm::exl3::ngramHeadFor(offsets, sizes, 2, 0, head) && head.head == 0 && head.localRow == 0,
+            "row 0 did not map to the first head's first row");
+    require(gm::exl3::ngramHeadFor(offsets, sizes, 2, 10000017, head) && head.head == 0 && head.localRow == 10000017,
+            "the last row of head 0 did not stay in head 0");
+    require(gm::exl3::ngramHeadFor(offsets, sizes, 2, 10000018, head) && head.head == 1 && head.localRow == 0,
+            "head 1's first row did not start at its own 0");
+    require(gm::exl3::ngramHeadFor(offsets, sizes, 2, 1250027, head) && head.head == 0 && head.localRow == 1250027 &&
+                gm::exl3::ngramHeadFor(offsets, sizes, 2, 1250028, head) && head.head == 0 && head.localRow == 1250028,
+            "a shard boundary moved a row into another head");
+    require(gm::exl3::ngramHeadFor(offsets, sizes, 2, 160000017, head) && head.head == 1 && head.localRow == 150000000 - 1,
+            "the last row did not map to the last head's last row");
+    // A row in no head's range is refused rather than clamped to a neighbour, which
+    // would serve that neighbour's bias across the whole gap.
+    require(!gm::exl3::ngramHeadFor(offsets, sizes, 2, 160000018, head), "a row past every head was accepted");
+    require(!gm::exl3::ngramHeadFor(offsets, sizes, 0, 0, head), "a checkpoint with no heads mapped a row anywhere");
+    // Heads that do not tile the row space: one before the first head's start and
+    // one in the gap between the two must be refused, not bridged into a neighbour.
+    // Head 0 covers 10..19 and head 1 covers 30..39 here.
+    const std::uint64_t gappedOffsets[] = {10, 30};
+    const std::uint64_t gappedSizes[] = {10, 10};
+    require(!gm::exl3::ngramHeadFor(gappedOffsets, gappedSizes, 2, 5, head), "a row before the first head was mapped");
+    require(!gm::exl3::ngramHeadFor(gappedOffsets, gappedSizes, 2, 25, head), "a row in a gap was mapped into a head");
+    require(gm::exl3::ngramHeadFor(gappedOffsets, gappedSizes, 2, 15, head) && head.head == 0 && head.localRow == 5 &&
+                gm::exl3::ngramHeadFor(gappedOffsets, gappedSizes, 2, 35, head) && head.head == 1 && head.localRow == 5,
+            "a row inside an offset head did not map to it");
+    std::cout << "the head mapping: boundaries, the shard straddle and gaps all resolved\n";
+  }
+
   // A trellis-quantized n-gram table's rows, which are a THIRD sub-format again:
   // row[i] = codebook[state_i] * scale + bias[i], with no Hadamard and no signs.
   // Decoding one with the token table's decoder would load without complaint and

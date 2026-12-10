@@ -314,6 +314,41 @@ inline void reconstructRows(float *out, uint32_t rows, uint32_t columns, const f
   return 1 + uint64_t(rowDim) * bits / 16;
 }
 
+// Which hash head a table's global row belongs to, and its row within that head.
+//
+// Pure, and worth being so: this is where a trellis n-gram table can go wrong with
+// no shape disagreeing. head_offsets and head_vocab_sizes are separate tensors
+// whose lengths need not match the table's row count, and an off-by-one at a
+// boundary -- or one head's bias standing in for a neighbour's -- decodes every
+// affected row into a plausible number rather than an error. Shards split at a
+// fixed row count (1250028 for Qwen4-35B-A3B) that does not align with head
+// sizes, so a head straddles two shards: this takes the GLOBAL row and never a
+// shard-local one.
+//
+// False when the row falls in no head's range. That is a checkpoint that does not
+// describe its own table, not a row to clamp into the nearest head: clamping would
+// serve one head's bias for another's across the whole tail.
+struct NgramHead final {
+  uint32_t head;
+  uint64_t localRow;
+};
+
+[[nodiscard]] inline bool ngramHeadFor(const std::uint64_t *offsets, const std::uint64_t *vocabSizes,
+                                       std::uint32_t heads, std::uint64_t globalRow, NgramHead &out) noexcept {
+  for (std::uint32_t head = 0; head < heads; ++head) {
+    const std::uint64_t start = offsets[head];
+    const std::uint64_t size = vocabSizes[head];
+    // Compared as globalRow - start < size rather than globalRow < start + size so
+    // a checkpoint claiming more rows than uint64_t holds cannot wrap; the >= above
+    // makes the subtraction safe.
+    if (globalRow >= start && globalRow - start < size) {
+      out = NgramHead{head, globalRow - start};
+      return true;
+    }
+  }
+  return false;
+}
+
 // One row of a trellis-quantized n-gram table: row[i] = codebook[state_i] * scale
 // + bias[i].
 //
