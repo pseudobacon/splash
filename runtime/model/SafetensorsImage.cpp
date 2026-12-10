@@ -768,8 +768,37 @@ private:
   // fine-grained FP8 (floatQuantized) is the one their tensor types state;
   // the integers of GPTQ, AWQ, AutoRound and compressed-tensors'
   // pack-quantized (integerQuantized) a zero-point format.
+  // An EXL3 module's weights as a source: its trellis slab and its two rank-1
+  // scales. There is no group size to check -- EXL3 scales one input column and
+  // one output row, not a group -- so what decides is the slab's shape, which is
+  // [columns/16, rows/16, 16*bits]: its first dimension counts the tensor's
+  // COLUMNS, and its last says the bits.
+  //
+  // The destination is af4g64, and Exl3Rows.hpp encodes that format alone.
+  std::optional<TensorRows> exl3Rows(const std::string &module, const SourceTensor &trellis, uint64_t rows,
+                                     uint64_t columns) const {
+    const SourceTensor &suh = require(module + ".suh", {"F16"}, {columns});
+    const SourceTensor &svh = require(module + ".svh", {"F16"}, {rows});
+    if (trellis.dtype != "I16" || trellis.shape.size() != 3 || columns % 128 || rows % 128 ||
+        trellis.shape[0] != columns / 16 || trellis.shape[1] != rows / 16 || trellis.shape[2] % 16 ||
+        trellis.shape[2] / 16 < 1 || trellis.shape[2] / 16 > 8)
+      throw WeightStoreError("an EXL3 tensor's trellis does not match its sides: " + module);
+    const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
+    TensorRows source;
+    source.name = module;
+    source.type = format.ggml_type;
+    source.rows = rows;
+    // rowBytes names the destination's native rows for a source that builds one.
+    source.rowBytes = ggufRowBytes(format, columns);
+    source.exl3 = gguf::Exl3Source{&trellis, &suh, &svh, uint32_t(rows), uint32_t(columns),
+                             uint32_t(trellis.shape[2] / 16)};
+    return source;
+  }
+
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
+    if (const SourceTensor *trellis = checkpoint_.find(module + ".trellis"))
+      return exl3Rows(module, *trellis, rows, columns);
     const SourceTensor *packed = checkpoint_.find(module + ".weight_packed");
     if (experts == 1 && (checkpoint_.find(module + ".qweight") || (packed && packed->dtype == "I32")))
       return integerQuantized(module, rows, columns);
@@ -1198,10 +1227,19 @@ void walkImages(const QwenTargetDimensions &g, ModuleNames names, const std::vec
 
 } // namespace
 
+// Whether a checkpoint holds a module's tensors. A BF16, MLX affine, NVFP4 or
+// FP8 checkpoint names each of them by its .weight; an EXL3 one's are a trellis
+// slab with .suh and .svh beside it and no .weight at all. Naming detection asks
+// only whether a module exists, so it asks for either.
+bool holdsModule(const SafetensorsCheckpoint &checkpoint, std::string_view stem) {
+  const std::string module(stem);
+  return checkpoint.find(module + ".weight") != nullptr || checkpoint.find(module + ".trellis") != nullptr;
+}
+
 ModuleNames moduleNames(const SafetensorsCheckpoint &checkpoint) {
-  if (checkpoint.find("language_model.model.embed_tokens.weight")) return ModuleNames::Mlx;
-  if (checkpoint.find("model.language_model.embed_tokens.weight")) return ModuleNames::Transformers;
-  if (checkpoint.find("model.embed_tokens.weight")) return ModuleNames::MlxLm;
+  if (holdsModule(checkpoint, "language_model.model.embed_tokens")) return ModuleNames::Mlx;
+  if (holdsModule(checkpoint, "model.language_model.embed_tokens")) return ModuleNames::Transformers;
+  if (holdsModule(checkpoint, "model.embed_tokens")) return ModuleNames::MlxLm;
   throw WeightStoreError("the checkpoint holds no token table: language_model.model.embed_tokens, "
                          "model.language_model.embed_tokens or model.embed_tokens");
 }
@@ -1215,9 +1253,9 @@ PleTableModules pleTableModules(const SafetensorsCheckpoint &checkpoint, uint32_
   PleTableModules table;
   std::string modules = stem;
   for (const char *shards : {"shards.", "shard_"})
-    if (checkpoint.find(stem + shards + "0.weight")) modules = stem + shards;
+    if (holdsModule(checkpoint, stem + shards + "0")) modules = stem + shards;
   table.perHead = modules == stem;
-  for (uint32_t index = 0; checkpoint.find(modules + std::to_string(index) + ".weight"); ++index)
+  for (uint32_t index = 0; holdsModule(checkpoint, modules + std::to_string(index)); ++index)
     table.modules.push_back(modules + std::to_string(index));
   return table;
 }
