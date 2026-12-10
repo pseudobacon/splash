@@ -4,6 +4,7 @@
 #include "metal/abi/GgufRepack.h"
 #include "model/AffineQuant.hpp"
 #include "model/Exl3Rows.hpp"
+#include "model/FloatValues.hpp"
 #include "model/Bfloat16.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
@@ -281,11 +282,6 @@ void readExl3Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
 // The values of a block_q8_0.
 constexpr uint32_t kQ8_0BlockValues = kQuantFormats[GGUF_FMT_Q80].block_elements;
 
-// The float the bits of a BF16 or, with float16, an F16 value hold.
-float widenFloat16(uint16_t bits, bool float16) {
-  return float16 ? static_cast<float>(std::bit_cast<__fp16>(bits)) : widenBfloat16(bits);
-}
-
 // AWQ's order of a word's eight 4-bit codes: row 8 w + i of word w is at
 // bits 4 kAwqOrder[i] (AutoAWQ packs row order_map[j], order_map {0, 2, 4,
 // 6, 1, 3, 5, 7}, at bits 4 j; vLLM's awq_triton.py reverse_awq_order).
@@ -407,7 +403,7 @@ void readIntegerRows(const gguf::TensorRows &rows, uint64_t start, uint64_t coun
     for (uint64_t g = 0; g < groups; ++g) {
       const uint64_t j = groupOf[g];
       const uint16_t stored = byRows ? scaleValues[r * scaleRow + j] : scaleValues[(j - lowGroup) * scaleRow + row];
-      const float scale = widenFloat16(stored, !bfloat16);
+      const float scale = !bfloat16 ? widenFloat16(stored) : widenBfloat16(stored);
       uint32_t zero = 1u << (bits - 1);
       if (byRows && source.zeros) {
         zero = (zeroWords[(row / perWord - zeroFirst) * zeroRow + j] >> (bits * (row % perWord))) & mask;
@@ -480,7 +476,7 @@ void quantizeFloat16Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
     for (size_t i = 0; i < values.size(); ++i) {
       uint16_t bits;
       std::memcpy(&bits, source.data() + 2 * i, 2);
-      values[i] = widenFloat16(bits, float16);
+      values[i] = float16 ? widenFloat16(bits) : widenBfloat16(bits);
     }
     for (uint64_t b = 0; b < perRead * blocks; ++b)
       (mxfp8 ? quantizeMxfp8Block : quantizeQ8_0Block)(values.data() + b * format.block_elements,
@@ -617,19 +613,8 @@ void readRows(const gguf::TensorRows &rows, uint64_t first, uint64_t count, uint
   }
 }
 
-// Value i of `values` of type F32, BF16 or F16 (ggml::k*), and the bytes
-// each takes.
+// The bytes each value of type F32, BF16 or F16 (ggml::k*) takes.
 uint64_t floatBytes(uint32_t type) { return type == ggml::kF32 ? 4 : 2; }
-float floatValue(const uint8_t *values, uint64_t i, uint32_t type) {
-  if (type == ggml::kF32) {
-    float value;
-    std::memcpy(&value, values + 4 * i, 4);
-    return value;
-  }
-  uint16_t bits;
-  std::memcpy(&bits, values + 2 * i, 2);
-  return widenFloat16(bits, type == ggml::kF16);
-}
 
 // Writes the bf16 values `count` F32 (or F16) values of `type` equal: the
 // kernels read these tensors as bf16, and loading never rounds a weight.
@@ -642,42 +627,8 @@ void narrowToBfloat16(const uint8_t *values, uint64_t count, uint32_t type, uint
   }
 }
 
-// Writes the F32 values `count` BF16 (or, with float16, F16) values equal.
-void widenToFloat32(const uint8_t *values, uint64_t count, bool float16, uint8_t *to) {
-  for (uint64_t i = 0; i < count; ++i) {
-    uint16_t bits;
-    std::memcpy(&bits, values + 2 * i, 2);
-    const float widened = widenFloat16(bits, float16);
-    std::memcpy(to + 4 * i, &widened, 4);
-  }
-}
 
-// Writes the F32 values of `rows` rows of `columns` BF16 (or F32) values
-// transposed: value c of row r at index c * rows + r.
-void transposeToFloat32(const uint8_t *values, uint64_t rows, uint64_t columns, bool bfloat16, uint8_t *to) {
-  for (uint64_t r = 0; r < rows; ++r)
-    for (uint64_t c = 0; c < columns; ++c) {
-      float value;
-      if (bfloat16) {
-        uint16_t bits;
-        std::memcpy(&bits, values + 2 * (r * columns + c), 2);
-        value = widenBfloat16(bits);
-      } else {
-        std::memcpy(&value, values + 4 * (r * columns + c), 4);
-      }
-      std::memcpy(to + 4 * (c * rows + r), &value, 4);
-    }
-}
 
-// Writes the F32 1 + w of `count` BF16, F16 or F32 RMSNorm weights w of
-// `type`, which transformers stores 1 below the weights the norm multiplies
-// by.
-void centeredNorm(const uint8_t *values, uint64_t count, uint32_t type, uint8_t *to) {
-  for (uint64_t i = 0; i < count; ++i) {
-    const float value = 1.0F + floatValue(values, i, type);
-    std::memcpy(to + 4 * i, &value, 4);
-  }
-}
 
 uint64_t copiedBytes(const gguf::Copy &copy, uint64_t sourceBytes) {
   return gguf::convertedBytes(copy.source, copy.conversion, sourceBytes);
@@ -697,14 +648,14 @@ uint64_t copyBytes(const gguf::Copy &copy) {
 void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::function<void()>> &tasks) {
   const gguf::TensorRows &rows = copy.source;
   if (copy.conversion == gguf::Conversion::TransposeToFloat32) {
-    const uint64_t bytes = rows.rows * rows.imageRowBytes(), valueBytes = rows.type == ggml::kBF16 ? 2 : 4;
+    const uint64_t bytes = rows.rows * rows.imageRowBytes(), valueBytes = floatValueStride(rows.type);
     if (bytes > kLoadStepBytes || rows.imageRowBytes() % valueBytes)
       throw GgufError("a transposed copy is not whole values within one step: " + rows.name);
     tasks.push_back([&copy, image, bytes, valueBytes] {
       const gguf::TensorRows &rows = copy.source;
       std::vector<uint8_t> staging(bytes);
       readRows(rows, 0, rows.rows, 0, rows.imageRowBytes(), staging.data());
-      transposeToFloat32(staging.data(), rows.rows, rows.imageRowBytes() / valueBytes, valueBytes == 2,
+      transposeToFloat32(staging.data(), rows.rows, rows.imageRowBytes() / valueBytes, rows.type,
                          image + copy.destination);
     });
     return;
@@ -732,19 +683,14 @@ void addCopyTasks(uint8_t *image, const gguf::Copy &copy, std::vector<std::funct
           narrowToBfloat16(staging.data(), count * width / floatBytes(rows.type), rows.type, to, rows.name);
           break;
         case gguf::Conversion::WidenToFloat32:
-          widenToFloat32(staging.data(), count * width / 2, rows.type == ggml::kF16, to);
+          widenValuesToFloat32(staging.data(), count * width / floatValueStride(rows.type), rows.type, to);
           break;
         case gguf::Conversion::CenteredNorm:
-          centeredNorm(staging.data(), count * width / floatBytes(rows.type), rows.type, to);
+          centeredNorm(staging.data(), count * width / floatValueStride(rows.type), rows.type, to);
           break;
-        case gguf::Conversion::Decay: {
-          // An F16 A_log's F32 values, which the decay takes as an F32 one's.
-          const uint64_t values = count * width / floatBytes(rows.type);
-          std::vector<uint8_t> widened(rows.type == ggml::kF16 ? values * 4 : 0);
-          if (rows.type == ggml::kF16) widenToFloat32(staging.data(), values, true, widened.data());
-          writeGdnDecay(widened.empty() ? staging.data() : widened.data(), values, rows.type == ggml::kBF16, to);
+        case gguf::Conversion::Decay:
+          gdnDecay(staging.data(), count * width / floatValueStride(rows.type), rows.type, to);
           break;
-        }
         case gguf::Conversion::DequantizeToFloat32: // decoded on the GPU (addDecodedChunks)
         case gguf::Conversion::TransposeToFloat32:  // one task of its own (above)
         case gguf::Conversion::None: break;
@@ -1000,7 +946,7 @@ bool exactlyMxfp8(const WeightSource &file, uint64_t offset, uint64_t values, ui
     for (uint64_t i = 0; i < kBlock; ++i) {
       uint16_t bits;
       std::memcpy(&bits, bytes + 2 * i, 2);
-      block[i] = widenFloat16(bits, float16);
+      block[i] = float16 ? widenFloat16(bits) : widenBfloat16(bits);
     }
     return gguf::mxfp8Block(block, encoded) && encoded[0] <= kMaxMxfp8Exponent;
   });
