@@ -2193,6 +2193,25 @@ void testSyntheticQwen4MlxCommunity(MetalBackend &backend, const std::filesystem
     require(refused, "a PLE table scaled by 2 was not refused by its weight_scale");
 }
 
+// A trellis table's geometry lives in __metadata__ and nowhere else: a ring's
+// word count does not determine its width, so 65 words is as easily 256 positions
+// at 4 bits as 128 at 8. Reading it back is what makes that guessable no longer.
+void testTrellisMetadata() {
+    TempDirectory temporary;
+    const std::filesystem::path root = temporary.path() / "ngram";
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", {},
+                                      {{"format", "exl3_ngram_trellis"}, {"row_dim", "128"}, {"K", "8"}});
+    const auto metadata = splash::model::SafetensorsCheckpoint(root / "target").metadata();
+    require(metadata.count("row_dim") == 1 && metadata.at("row_dim") == "128" && metadata.at("K") == "8",
+            "a shard's __metadata__ did not come back with its row_dim and K");
+
+    // A checkpoint with no metadata block reports none rather than inventing one,
+    // so a caller cannot mistake an absent geometry for a default one.
+    splash::test::writeSyntheticShard(root / "target" / "model.safetensors", {});
+    require(splash::model::SafetensorsCheckpoint(root / "target").metadata().empty(),
+            "a shard with no __metadata__ reported one anyway");
+}
+
 int main(int argc, const char *argv[]) {
     if (argc != 3) {
         std::cerr << "usage: model_loading_test <test.metallib> <splash.metallib>\n";
@@ -2200,6 +2219,7 @@ int main(int argc, const char *argv[]) {
     }
     try {
         testStartupCapabilities();
+        testTrellisMetadata();
         MetalBackend backend(argv[1]);
         TempDirectory temporary;
         testWeightImages(backend, temporary.path());

@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <map>
 #include <fstream>
 #include <type_traits>
 #include <string>
@@ -35,9 +36,21 @@ struct SyntheticTensor final {
 
 // A safetensors shard of tensors whose values are all zero but those given
 // data: the zeros are a hole in the file, so a large model costs no disk.
+// `metadata` is the safetensors __metadata__ block, empty by default: only the
+// trellis path needs one, and it carries the table's geometry, which no tensor's
+// shape reveals.
 inline void writeSyntheticShard(const std::filesystem::path &path,
-                                const std::vector<SyntheticTensor> &tensors) {
+                                const std::vector<SyntheticTensor> &tensors,
+                                const std::map<std::string, std::string> &metadata = {}) {
   std::string header = "{";
+  if (!metadata.empty()) {
+    header += R"("__metadata__":{)";
+    for (const auto &[key, value] : metadata) {
+      if (header.back() != '{') header += ",";
+      header += "\"" + key + "\":\"" + value + "\"";
+    }
+    header += "},";
+  }
   uint64_t offset = 0;
   std::vector<uint64_t> offsets;
   for (const SyntheticTensor &tensor : tensors) {

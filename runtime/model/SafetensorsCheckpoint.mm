@@ -34,6 +34,10 @@ uint32_t elementBytes(const std::string &type) {
 }
 
 using TensorIndex = std::map<std::string, SourceTensor, std::less<>>;
+// A file's __metadata__ block. EXL3's ngram file records row_dim and K here, and a
+// ring's width cannot be recovered from its word count -- 65 words is 128 positions
+// at 8 bits or 256 at 4 -- so this is the only place those two can be read from.
+using Metadata = std::map<std::string, std::string, std::less<>>;
 
 // A shard's tensor record: its dtype, shape and bytes [begin, end) of the
 // file's dataBytes of tensor data.
@@ -69,7 +73,7 @@ constexpr size_t kMaxTensors = size_t{1} << 20;
 // Adds the tensors of a shard's header to tensors, whose count and the
 // checkpoint's metadataBytes are bounded, and sets where its data starts. Of
 // a header alone, its tensors' data lies past it.
-void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataBytes, SourceContents contents) {
+void indexShard(WeightSource &file, TensorIndex &tensors, Metadata &metadata, uint64_t &metadataBytes, SourceContents contents) {
   if (file.bytes() < 8) throw WeightStoreError("truncated safetensors file");
   uint64_t headerBytes = 0;
   readWeightBytes(file.descriptor(), 0, {reinterpret_cast<uint8_t *>(&headerBytes), 8});
@@ -85,7 +89,22 @@ void indexShard(WeightSource &file, TensorIndex &tensors, uint64_t &metadataByte
   for (id key in index) {
     if (![key isKindOfClass:[NSString class]] || [key lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 1024)
       throw WeightStoreError("invalid tensor name");
-    if ([key isEqualToString:@"__metadata__"]) continue;
+    if ([key isEqualToString:@"__metadata__"]) {
+      // Kept rather than skipped: it is where a trellis table's geometry lives.
+      // Safetensors metadata is a flat object of strings, but nothing guarantees the
+      // values are strings, so a non-string is skipped rather than stringified --
+      // reading an integer 8 as "8" and a float 8.0 as "8.0" differently would be
+      // its own small trap.
+      if (NSDictionary *const block = index[key]; [block isKindOfClass:[NSDictionary class]]) {
+        for (id field in block) {
+          if (![field isKindOfClass:[NSString class]]) continue;
+          NSString *const value = block[field];
+          if (![value isKindOfClass:[NSString class]]) continue;
+          metadata[[field UTF8String]] = [value UTF8String];
+        }
+      }
+      continue;
+    }
     if (tensors.size() == kMaxTensors) throw WeightStoreError("source tensor metadata exceeds bounds");
     SourceTensor tensor = tensorRecord(index[key], file,
                                        contents == SourceContents::Headers ? std::numeric_limits<uint64_t>::max()
@@ -125,6 +144,7 @@ struct SafetensorsCheckpoint::Impl {
   std::vector<std::unique_ptr<WeightSource>> files;
   TensorIndex tensors;
   SourceContents contents = SourceContents::Files;
+  Metadata metadata;
 };
 
 SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &directory, SourceContents contents)
@@ -135,7 +155,7 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     for (const auto &path : shardPaths(directory)) {
       @autoreleasepool {
         auto file = std::make_unique<WeightSource>(path);
-        indexShard(*file, impl_->tensors, metadataBytes, contents);
+        indexShard(*file, impl_->tensors, impl_->metadata, metadataBytes, contents);
         impl_->files.push_back(std::move(file));
       }
     }
@@ -160,6 +180,7 @@ std::vector<std::string> SafetensorsCheckpoint::names(std::string_view prefix) c
     result.push_back(it->first);
   return result;
 }
+std::map<std::string, std::string, std::less<>> SafetensorsCheckpoint::metadata() const { return impl_->metadata; }
 void SafetensorsCheckpoint::checkUnchanged() const { for (const auto &source : impl_->files) source->checkUnchanged(); }
 
 } // namespace splash::model

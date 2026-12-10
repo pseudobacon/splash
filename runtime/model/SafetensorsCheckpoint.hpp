@@ -3,6 +3,7 @@
 #include "model/WeightSource.hpp"
 
 #include <filesystem>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -30,6 +31,11 @@ public:
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;
   // The names of its tensors that start with prefix, in order.
   [[nodiscard]] std::vector<std::string> names(std::string_view prefix) const;
+  // A file's __metadata__ block, empty if it has none. EXL3's ngram file records
+  // its table's geometry here -- row_dim and K -- and neither can be recovered
+  // from a tensor's shape: a trellis ring's width does not determine its word
+  // count, so 65 words is as easily 256 positions at 4 bits as 128 at 8.
+  [[nodiscard]] std::map<std::string, std::string, std::less<>> metadata() const;
   void checkUnchanged() const;
 private:
   struct Impl;
