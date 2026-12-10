@@ -23,6 +23,7 @@
 
 #include "TestChecks.hpp"
 #include "model/GgufImage.hpp"
+#include "model/Exl3Codec.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/WeightSource.hpp"
 
@@ -254,6 +255,51 @@ int main(int argc, char **argv) {
               << " rings at " << bits << " bits, identical\n";
   }
 
+  // ---------------------------------------------------------------------------
+  // A trellis-quantized n-gram table's rows, which are a THIRD sub-format again:
+  // row[i] = codebook[state_i] * scale + bias[i], with no Hadamard and no signs.
+  // Decoding one with the token table's decoder would load without complaint and
+  // retrieve the wrong embeddings, so it is checked on its own.
+  // ---------------------------------------------------------------------------
+  if (argc > 3) {
+    std::ifstream head(argv[3], std::ios::binary);
+    char ringMagic[4] = {0};
+    int32_t rowDim = 0, bits = 0, picks = 0;
+    head.read(ringMagic, 4);
+    head.read(reinterpret_cast<char *>(&rowDim), 4);
+    head.read(reinterpret_cast<char *>(&bits), 4);
+    head.read(reinterpret_cast<char *>(&picks), 4);
+    require(std::string(ringMagic, 4) == "EXLN", std::string(argv[3]) + " is not an n-gram fixture");
+
+    // Named sizes, so no declaration reads as a function and no brace list has to
+    // narrow a uint32_t into a float.
+    const std::size_t dim = std::size_t(rowDim);
+    const std::size_t rowCount = std::size_t(picks);
+    const std::uint64_t wordsPerRow = gm::exl3::ngramWordsPerRow(std::uint32_t(rowDim), std::uint32_t(bits));
+
+    std::vector<std::uint16_t> biasBits(dim);
+    head.read(reinterpret_cast<char *>(biasBits.data()), biasBits.size() * 2);
+    std::vector<float> bias(dim);
+    for (std::size_t i = 0; i < dim; ++i) bias[i] = gm::exl3::fromHalf(biasBits[i]);
+
+    std::vector<std::vector<std::uint16_t>> packed(rowCount, std::vector<std::uint16_t>(wordsPerRow));
+    for (auto &row : packed) head.read(reinterpret_cast<char *>(row.data()), row.size() * 2);
+    std::vector<std::vector<float>> want(rowCount, std::vector<float>(dim));
+    for (auto &row : want) head.read(reinterpret_cast<char *>(row.data()), row.size() * 4);
+
+    float worst = 0.0F;
+    for (std::size_t i = 0; i < rowCount; ++i) {
+      std::vector<float> got(dim);
+      gm::exl3::decodeNgramRow(packed[i].data(), std::uint32_t(rowDim), std::uint32_t(bits), bias.data(),
+                               got.data());
+      for (std::size_t j = 0; j < dim; ++j) worst = std::max(worst, std::fabs(got[j] - want[i][j]));
+    }
+    require(worst < 1e-5F, "the n-gram rows differ from the reference's by " + std::to_string(worst));
+    std::cout << "the n-gram rows: " << picks << " rows of " << rowDim << " at " << bits << " bits, worst "
+              << worst << "\n";
+  }
+
+  // ---------------------------------------------------------------------------
   std::cout << "RowReader::Exl3 writes the repack's rows\n";
   return 0;
 }

@@ -304,6 +304,59 @@ inline void reconstructRows(float *out, uint32_t rows, uint32_t columns, const f
 // the token table's rings (ngram_codec.py)
 // ---------------------------------------------------------------------------
 
+// Words one ring takes: `rowDim` positions at `bits` bits each, packed into
+// uint16 words, plus the ring's own float16 scale in its first word. This is
+// ExLlamaV3's ngram_codec.words_per_row, and it is why a ring's width cannot be
+// read back from its word count alone: 65 words is 128 positions at 8 bits or
+// 256 at 4. Both of this checkpoint's tables are recorded in the ngram file's
+// __metadata__ (row_dim 128, K 8), which SafetensorsCheckpoint does not expose.
+[[nodiscard]] inline constexpr uint64_t ngramWordsPerRow(uint32_t rowDim, uint32_t bits) noexcept {
+  return 1 + uint64_t(rowDim) * bits / 16;
+}
+
+// One row of a trellis-quantized n-gram table: row[i] = codebook[state_i] * scale
+// + bias[i].
+//
+// NOT the token table's decode. That one rotates each ring of 256 by H256/sqrt(256)
+// and multiplies by a table of signs; this one does neither. ExLlamaV3's
+// ngram_codec.dequant_rows is codebook[states] * scale plus a per-row bias, and
+// the difference is not academic -- decoding a Qwen4-35B-A3B PLE row with the
+// token table's decoder would produce a table that loads without complaint and
+// retrieves the wrong embeddings. Checked against an independent quantization of
+// the same model: +0.9893 without the bias, +0.9966 with head_bias[0] added back,
+// which is what "subtract the head's bias before quantizing, add it after" means.
+//
+// `bias` is the row's own bias, already gathered for whichever hash head the row
+// belongs to, or null for none. A row is one ring, so it decodes on its own.
+inline void decodeNgramRow(const uint16_t *row, uint32_t rowDim, uint32_t bits, const float *bias, float *out) {
+  if (rowDim < 16 || rowDim % 16) throw std::invalid_argument("an n-gram ring is a whole number of 16 positions");
+  if (bits < 1 || bits > 8) throw std::invalid_argument("an n-gram ring's bits must be 1 to 8");
+  const uint32_t streamBits = rowDim * bits;
+  const uint32_t ringWords = uint32_t(streamBits / 16);
+
+  // The ring is tail-biting: position i's 16-bit state is the 16 stream bits
+  // ending at bit (i+1)*bits - 1, taken modulo the ring, so position i's bit m
+  // lives at stream bit ((i - m/bits) mod rowDim)*bits + m%bits. That wrap is the
+  // whole difference from a plain bitstring, and getting it wrong would decode
+  // every row but the first plausibly.
+  std::vector<uint32_t> stream(ringWords * 16);
+  for (uint32_t w = 0; w < ringWords; ++w)
+    for (uint32_t b = 0; b < 16; ++b) stream[w * 16 + b] = (row[1 + w] >> b) & 1u;
+
+  const float scale = fromHalf(row[0]);
+  std::vector<float> values(rowDim);
+  for (uint32_t i = 0; i < rowDim; ++i) {
+    uint32_t state = 0;
+    for (uint32_t m = 0; m < 16; ++m) {
+      const uint32_t at = ((i + rowDim - m / bits) % rowDim) * bits + m % bits;
+      state |= stream[at] << m;
+    }
+    values[i] = decodeMul1(uint16_t(state)) * scale;
+    if (bias) values[i] += bias[i];
+  }
+  for (uint32_t i = 0; i < rowDim; ++i) out[i] = values[i];
+}
+
 // One row of a trellis-quantized token table.
 //
 // ngram_codec's ring, at this checkpoint's row width of 256 and K of 6: a row

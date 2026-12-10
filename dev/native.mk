@@ -141,6 +141,9 @@ EXL3_ROWS_FIXTURE := dev/tests/fixtures/exl3-rows.bin
 EXL3_REPACK_FIXTURE := dev/tests/fixtures/exl3-repack.bin
 # The token table's rings beside the BF16 rows the reference decodes from them.
 EXL3_RING_FIXTURE := dev/tests/fixtures/exl3-ring.bin
+# A trellis-quantized n-gram table's rows beside the values the reference decodes
+# from them -- a third sub-format again, with no Hadamard and no signs.
+EXL3_NGRAM_FIXTURE := dev/tests/fixtures/exl3-ngram.bin
 # An MLX config.json and a DFlash2 draft config built like each family's.
 MODEL_CONFIGS := dev/tests/fixtures/model-configs
 TEST_KV_PAGE_CACHE_TEST := $(ENGINE_TEST_BUILD)/kv-page-cache
@@ -766,7 +769,7 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TEST_BACKEND_BENC
 	$(ENGINE_CPU_STEP) $(TEST_SLOT_RECYCLER)
 	$(ENGINE_CPU_STEP) $(TEST_EXL3_CODEC) $(EXL3_CODEC_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_EXL3_ROWS) $(EXL3_ROWS_FIXTURE)
-	$(ENGINE_CPU_STEP) $(TEST_EXL3_REPACK) $(EXL3_REPACK_FIXTURE) $(EXL3_RING_FIXTURE)
+	$(ENGINE_CPU_STEP) $(TEST_EXL3_REPACK) $(EXL3_REPACK_FIXTURE) $(EXL3_RING_FIXTURE) $(EXL3_NGRAM_FIXTURE)
 	$(ENGINE_CPU_STEP) $(TEST_FLOAT_VALUES)
 	$(ENGINE_CPU_STEP) $(TEST_EXPERT_CHUNK_LAYOUT)
 	$(ENGINE_CPU_STEP) $(TEST_VERIFY_BUDGET)
