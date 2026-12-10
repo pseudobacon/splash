@@ -5,7 +5,8 @@ a fresh session in this folder can pick it up without re-deriving anything.
 Everything marked *verified* was measured, not assumed; the commands to reproduce
 are given.
 
-Last updated 9 Dec. Prior session: `01a258bb` (cwd `/Users/cwong/ai/splash`).
+Last updated 10 Dec, after 12 commits. Prior sessions: `01a258bb` (cwd
+`/Users/cwong/ai/splash`) and `01a25bc2` (this folder).
 
 ## What this is for
 
@@ -34,7 +35,7 @@ another's files.
 | --- | --- | --- |
 | `main` | `90755113` | upstream, **tag 1.8.0** |
 | `exp/p0-recon` | `447fe911` | the Qwen4-perf experiments, 132 commits past 1.7.6 |
-| `feat/exl3-source` | `9a7ef6b5` | **this port** — 6 files, nothing else |
+| `feat/exl3-source` | `23740715` | **this port** — 12 commits, 6 files plus tests |
 | `feat/bit-screen` | `11a57e8c` | BitScreen — 7 files, nothing else |
 | `feat/mallard-27b` | `be5eced0` | checked out at `/Users/cwong/ai/splash` |
 
@@ -45,6 +46,18 @@ Work here: `cd /Users/cwong/ai/splash-exl3 && git checkout feat/exl3-source`.
 
 The folder was `splash-176` and was renamed with `git worktree move`; the Splash
 server that was running with that cwd followed the rename and kept serving.
+
+## Done since the first handoff (7 commits after `7f2f3413`)
+
+| commit | what |
+| --- | --- |
+| `8cc4b94e` | `requireQuantization` dispatches `quant_method: "exl3"`; the config gate opens |
+| `fef04a35` | `model/Exl3Rows.hpp` — a row range to native af4g64 rows, via Splash's own `quantizeAffineGroup4` |
+| `cd0ab326` | the strip cache keyed on the packed pieces, not the `Tensor`'s address |
+| `0e733200` | `RowReader::Exl3` through `readRepackRows`, with an af4g64 format guard |
+| `eb1325cd` | naming detection and `quantized()` accept a trellis-named module |
+| `d01b8289` | `model/FloatValues.hpp` — float weights read at BF16, F16 or F32, test written first |
+| `23740715` | `normStorage` and `normWeight` read a norm at its own width |
 
 ## Done, and verified
 
@@ -133,38 +146,59 @@ Worst correlation +0.9926 across every tensor family. Note `switch_mlp.down_proj
 is **5-bit** in that checkpoint and `linear_attn.out_proj` 8-bit, while gate/up
 are 4-bit — read the bits from its `config.json`, do not assume.
 
-## Not done
+## Not done — and the one thing blocking it
 
-1. **Wire EXL3 into the repack.** Splash's `ModuleNames::Transformers` already
-   matches this checkpoint's naming (`model.language_model.*`, per-expert
-   `mlp.experts.<e>`), so name mapping exists. What's missing:
-   - `readRepackRows`/`readSourceRows` need a `RowReader::Exl3` case. In
-     `runtime/model/GgufPreparation.cpp` on `main`: the `enum class RowReader`
-     is at :65 and the dispatch switch at :394. Prefer the symbol names to these
-     line numbers — they moved once already between 1.7.6 and 1.8.0. Note 1.8.0
-     added a `ScaledFloat8` member the 1.7.6 tree did not have.
-   - **Do not decode row by row.** The two-sided H128 couples 128 rows and 128
-     columns, so back an EXL3 source with a per-source 128-row strip cache
-     (~1 MB at K=2048), decode a whole strip's full K width before slicing a
-     column window, and drop it once the scan advances.
-   - `quantizeRows` already turns BF16 source rows into native `af4g64`, so the
-     destination side exists — but `quantizeRows` throws for any format other
-     than `GGUF_FMT_AF4G64`, so that check has to widen if `af5g64` is chosen.
-   - The checkpoint fingerprint must cover `trellis`+`suh`+`svh` (+`signs`/`mul1`)
-     across shards; one logical weight spans several tensors and files.
-   - `embed_tokens` goes through `Builder::embedding`, which calls
-     `image_.copy(TensorRows)` — **not** a repack (`SafetensorsImage.cpp`, the
-     `void embedding(const std::string &module)` method, :344 on `main`). Its
-     rings are within a row, so that decode is per-row independent — easier than
-     the experts.
-2. **The PLE n-gram table.** 20.8 GiB in EXL3 (`exl3_ngram_trellis`, K=8,
-   160,000,3584 rows x 128 dims, 128 shards) against 10.73 GiB in the checkpoint
-   Splash serves today. It is a separate sub-format and Splash streams it via
-   `SparseRowStore`. **The user has said SSD utilisation is not a concern** and
-   that performance and accuracy are. Undecided.
-3. **MTP**: keep Splash's existing RadixArk DFlash2 draft; do not convert
-   `mtp4.safetensors`.
-4. **End-to-end validation** — blocked, see below.
+**The blocker is float16, not EXL3.** The checkpoint stores **62,429 float tensors
+as `torch.float16` and 73 as `torch.bfloat16`**, while its own `config.json`
+declares `text_config.dtype: "bfloat16"` — the checkpoint is internally
+inconsistent, and Splash keys off the tensors, not the config. Splash's safetensors
+planner was written when every checkpoint stored floats as BF16.
+
+The good news: **this is not a kernel problem.** The image layer already supports
+F16 — `GgufImage.cpp`'s `normType()` accepts `float16Type`, and
+`SafetensorsImage.cpp` already maps `weight.dtype == "F16"` to `ggml::kF16`. What
+is missing is the planning layer accepting F16 at each site.
+
+`model/FloatValues.hpp` (commit `d01b8289`) is the foundation and it is done:
+float weights read as F32 at BF16, F16 or F32, and the four conversions built on
+it take the type rather than a bool. Two claims it pins down by test, because the
+whole approach rests on them: **F16 to F32 is lossless** (10 mantissa and 5
+exponent bits embed exactly into 23 and 8), and **F16 to BF16 is not** (BF16 keeps
+7 mantissa bits against F16's 10) — so a value is widened, never narrowed between
+the two 16-bit forms. Splash's rule is that loading never rounds a weight.
+
+What remains, and why each is not a one-line change:
+
+| | |
+| --- | --- |
+| ~7 `require` sites in `SafetensorsImage.cpp` | `{"BF16","F32"}` at `floatSegment`, `{"BF16"}` at `floatVector`/`stored`/`embedding`/`timeBias`, `{"F32"}` at the scalars. Line 609 already accepts `{"BF16","F16"}` and is the precedent. |
+| kernel-type selection, not just dtype lists | `floatSegment` ends in `image_.copy(part, type != part.type ? NarrowToBfloat16 : None)`. An F16 tensor whose values are not BF16-exact reaches `narrowToBfloat16`, which **throws** (`"is not bf16-exact; it needs an F32 path"`) rather than silently rounding. Safe, but the fix is to give F16 an F32 route. |
+| the BF16-as-stored image forms | `stored()`, `normWeight`'s `Conversion::None` path and `embedding` copy BF16 *as stored*. An F16 source has no lossless landing there. **This is a design question, not a fix.** |
+| the PLE n-gram table | `decodeEmbedRow` hardcodes `kRingDim = 256, kBits = 6`; the table is `(128, 8)` plus a `[16, 128]` head bias. |
+| routed-expert naming | the `mlp.experts.<e>` path through `sectionExperts`. |
+
+**Where the failure currently stands.** `model-check` discards the planning refusal
+(`ModelDescriptor.mm` catches `std::exception` and resets the field, deliberately —
+"what `--weights auto` does to it stays unsaid"), so surfacing it temporarily is how
+to see it. It has moved twice:
+
+    before 23740715:  layers.0.attn_hyper_connection.hc_norm.weight
+    after:            layers.0.attn_hyper_connection.block_inject_weight.weight
+
+To surface it again, temporarily add a `fprintf(stderr, ...)` in the `catch` and
+rebuild; **revert it before committing.**
+
+Also still open:
+
+- **MTP**: keep Splash's existing RadixArk DFlash2 draft; do not convert
+  `mtp4.safetensors`.
+- **The PLE table's size**: 20.8 GiB in EXL3 against 10.73 GiB in what Splash
+  serves today. Its *geometry* matches what Splash streams (128 shards x
+  1,250,028 rows x 128 dims), so it maps rather than being a new sub-project — but
+  that is a 2x memory difference on a streamed table. The user has said SSD
+  utilisation is not a concern and that performance and accuracy are. Undecided.
+- **End-to-end validation** has never happened. Nothing here has loaded a
+  checkpoint; every claim is unit-level against the Python reference.
 
 ## Constraints
 
@@ -181,8 +215,54 @@ are 4-bit — read the bits from its `config.json`, do not assume.
   one. Mostly inert — modules are in memory — but a per-request disk read could
   mix versions. It runs `--no-webui`, so `chat.html` is presumably not served.
   Unverified.
-- Disk: ~81 GB free. A full converted checkpoint would be ~20 GB plus ~20 GB for
+- Disk: ~78 GB free. A full converted checkpoint would be ~20 GB plus ~20 GB for
   the n-gram table.
+- **The Metal suite must not run concurrently.** Running `test-engine-metal`'s 52
+  invocations four at a time produced a false failure: `ane-ffn faults` printed
+  every assertion as `ok` and then died on
+  `kIOGPUCommandBufferCallbackErrorTimeout`. Re-run alone it passes. Anything that
+  fails under parallelism should be re-run solo before it is believed. (The suite
+  is also slow for a reason worth knowing before assuming contention: `gguf-moe`
+  spends ~99% of its time in fp64 reference math on one core — a stack sample put
+  3294 samples in `runPlan`'s `exp`/`ldexp` and 30 in `CommandTicket::wait` —
+  because it checks the GPU against an analytic error bound computed by finite
+  differences. It is CPU-bound by design, not hung.)
+- **`make test-real` needs `make install MODEL=...` first.** Its `preflight`
+  checks that the model is installed under `install/models/`; the error message
+  ("Splash is not installed") is misleading and does not say that. `make install`
+  symlinks into the HF cache, it does not copy 32 GB. Its `MODEL_ROOT` also
+  resolves via `install/models.py link`, which prints a path without preparing it.
+- **There are eleven prepared model roots under the Splash installation and most
+  are Qwen3.8-27B.** Anything that picks "the first complete one" will test the
+  wrong model. Match on `model.json`'s `family`.
+
+## What has been run, and what has not
+
+| | result |
+| --- | --- |
+| `test-engine-cpu` | **passed in full**, zero recorded failures, several times |
+| the EXL3 suites | `exl3-codec` 7 cases, `exl3-rows` 6, `exl3-repack` 4 checks, `float-values` — all agree with the reference |
+| the loading-path Metal subset | **10/10 passed in 2:36** — `gguf-preparation`, `gguf-dequant`, `gguf-rotation`, `draft-preparation`, `expert-store`, `qwen4-kernels` x2, `inkling2-target` x2, `model-loading` |
+| the whole 52-invocation Metal suite | **never completed.** 13 passed and 1 false failure before it was stopped; the four slowest jobs are shader sweeps this port cannot affect, since no `.metal` file was touched |
+| `test-real` (the model oracle) | **never run.** It needs ~32 GB and the harness server down |
+
+The loading-path subset is the Metal tests worth running for this port: it covers
+the repack and load paths the commits actually touch. The shader sweeps
+(`gguf-moe` x4, `gguf-projection`, `dense-*`, attention) test kernels nobody here
+changed.
+
+## Scripts, in /Users/cwong/ai/exl3-probe/
+
+- `run-oracle.sh` — **written, not yet run.** Takes the serving Splash offline,
+  runs `make install`, the port's own suites, the five oracle invocations one at a
+  time (sequentially, on the lesson above), `test-engine-cpu`, and `model-check` on
+  the EXL3 checkpoint. Refuses to start below `NEED_GB` of memory rather than
+  thrash. Logs to `/Users/cwong/ai/oracle-<stamp>.log`.
+- `run-metal-parallel.py` — runs the Metal suite's invocations as parallel
+  processes, `--jobs N`, `--only PATTERN`, `--list`. State in
+  `--out/progress.tsv`, per-job logs, `summary.txt`.
+- `watch-metal.sh` — monitors that run from `progress.tsv` alone: `-n` one look,
+  `-f` follow the slowest log, `-i SECS` interval.
 
 ## Scratch, outside any repo
 
@@ -196,11 +276,18 @@ are 4-bit — read the bits from its `config.json`, do not assume.
 - `probe_embed.py` — the token table's ring sub-format.
 - `requant_loss.py` — the af4g64 loss measurement.
 - `make_fixture.py` — writes `dev/tests/fixtures/exl3-codec.bin`.
+- `make_rows_golden.py` — writes `dev/tests/fixtures/exl3-rows.bin`, the native
+  af4g64 rows `Exl3Rows.hpp` is checked against.
+- `make_repack_fixture.py` — writes `dev/tests/fixtures/exl3-repack.bin`, one
+  expert's packed pieces as a raw file.
+- `run-validation.sh` — the first unattended run; superseded by `run-oracle.sh`,
+  kept because its model-root resolution is where the family-matching bug was found.
 - `golden/vectors.bin` — 13 MB of full-correlation vectors; superseded by the
   committed fixture, safe to delete.
 
 Runs on `/Users/cwong/ai/splash/.venv/bin/python` (numpy 2.5.2, torch 2.15.0);
-system `python3` has neither.
+system `python3` has neither. Note `splash-exl3/.venv` is a *separate* venv, made
+by `make install-environment`, and is what the repo's own tools use.
 
 The MIT reference is at **`/Users/cwong/ai/exllamav3-ref`**, a clone of
 `turboderp-org/exllamav3` checked out at `ca5270c4` (mlxl3's pinned commit).
