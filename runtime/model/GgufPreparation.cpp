@@ -68,10 +68,15 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 // Q8_0, or exactly into MXFP8), or from E4M3 values and their tensor scale
 // (into BF16 rows as stored).
 enum class RowReader : uint8_t {
-  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Exl3, Exl3Rings
+  Stored, Safetensors, Integer, GgufNvfp4, QuantizedBfloat16, QuantizedFloat16, ScaledFloat8, Exl3, Exl3Rings,
+  Exl3Ngram
 };
 RowReader rowReader(const gguf::TensorRows &rows) {
-  if (rows.exl3.trellis) return rows.exl3.signs ? RowReader::Exl3Rings : RowReader::Exl3;
+  // ngramBias first: a n-gram table has no signs either, so testing signs
+  // alone would send it down the token table's decoder.
+  if (rows.exl3.trellis)
+    return rows.exl3.ngramBias ? RowReader::Exl3Ngram : rows.exl3.signs ? RowReader::Exl3Rings
+                                                                                : RowReader::Exl3;
   if (rows.safetensors.codes)
     return quant_zero_point_format(gguf_format_of(rows.type)) ? RowReader::Integer : RowReader::Safetensors;
   if (rows.ggufNvfp4RowBytes) return RowReader::GgufNvfp4;
@@ -277,6 +282,83 @@ void readExl3RingRows(const gguf::TensorRows &rows, uint64_t start, uint64_t cou
     uint8_t *destination = to + row * span;
     for (uint64_t i = 0; i < wanted; ++i) {
       const uint16_t bits = roundBfloat16(decoded[first + i]);
+      std::memcpy(destination + 2 * i, &bits, 2);
+    }
+  }
+}
+
+// An EXL3 n-gram (PLE) table's rows [start, start + count) as BF16_64 rows.
+//
+// A third sub-format, and not the token table's: each row is one ring of `rowDim`
+// positions at `bits` bits, decoded by decodeNgramRow -- codebook[states] * scale,
+// with no Hadamard and no signs -- and then the hash head's bias added back, which
+// is the arithmetic ngram.py's header describes and what an independent
+// quantization of the same model confirmed (+0.989330 without the bias, +0.996563
+// with head_bias[0]).
+//
+// BF16_64 is the destination because the gather's own kernel is BF16's: the format
+// table instantiates bf1664 as GgufEmbedBF16, so a stored row is flat contiguous
+// BF16 with no per-block header. It is BF16_64 rather than BF16 because a 128-column
+// table's rows are not whole 256-value blocks, and because the streamed-table path
+// recovers columns as rowBytes / block_bytes * block_elements in integer arithmetic:
+// 256 bytes over BF16's 512-byte block is 0, so a BF16 table of this width would
+// come back with no columns at all, while 256 over BF16_64's 128 gives 128 back.
+//
+// Only the rows asked for are read, one at a time, because a row decodes on its
+// own -- the ring is within it. readExl3Rows cannot serve this: it reads the whole
+// slab, and a streamed table must not (SafetensorsTarget.cpp:48-50 refuses a window
+// that is not whole rows).
+void readExl3NgramRows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, uint64_t column, uint64_t span,
+                       uint8_t *to) {
+  const gguf::Exl3Source &source = rows.exl3;
+  if (!source.ngramBias || !source.ngramOffsets || !source.ngramVocabSizes)
+    throw GgufError("an n-gram table is missing its bias, offsets or sizes: " + rows.name);
+  if (source.bits < 1 || source.bits > 8) throw GgufError("an n-gram ring's bits must be 1 to 8: " + rows.name);
+  if (!source.rowDim || source.rowDim % 16)
+    throw GgufError("an n-gram table's row_dim is not a whole number of 16 positions: " + rows.name);
+  if (source.columns != source.rowDim)
+    throw GgufError("an n-gram table's width is its row_dim: " + rows.name);
+  if (rows.type != kQuantFormats[GGUF_FMT_BF1664].ggml_type)
+    throw GgufError("an n-gram table reads as BF16_64: " + rows.name);
+  const uint64_t wordsPerRow = exl3::ngramWordsPerRow(source.rowDim, source.bits);
+  if (source.trellis->shape.size() != 2 || source.trellis->shape[0] != source.rows ||
+      source.trellis->shape[1] != wordsPerRow)
+    throw GgufError("an n-gram table's rings do not match its rows: " + rows.name);
+  if (column % 2 || span == 0 || span % 2 || column + span > source.columns * 2)
+    throw GgufError("an n-gram table's window is not whole BF16 values: " + rows.name);
+  const uint64_t first = column / 2, wanted = span / 2;
+
+  // The heads' offsets and sizes, and every head's bias. Sixteen heads of 128 F16
+  // values is 4 KiB, so reading them all once is cheaper than per row and keeps the
+  // per-row work to a decode.
+  const uint64_t heads = source.ngramOffsets->bytes / 8;
+  if (!heads || source.ngramVocabSizes->bytes != source.ngramOffsets->bytes)
+    throw GgufError("an n-gram table's heads are not described consistently: " + rows.name);
+  std::vector<std::uint64_t> offsets(heads), sizes(heads);
+  source.ngramOffsets->read(0, {reinterpret_cast<uint8_t *>(offsets.data()), offsets.size() * 8});
+  source.ngramVocabSizes->read(0, {reinterpret_cast<uint8_t *>(sizes.data()), sizes.size() * 8});
+  if (source.ngramBias->bytes != heads * source.rowDim * 2)
+    throw GgufError("an n-gram table's bias does not cover its heads: " + rows.name);
+  std::vector<std::uint16_t> biasBits(heads * source.rowDim);
+  source.ngramBias->read(0, {reinterpret_cast<uint8_t *>(biasBits.data()), biasBits.size() * 2});
+
+  std::vector<std::uint16_t> words(wordsPerRow);
+  std::vector<float> decoded(source.rowDim), bias(source.rowDim);
+  for (uint64_t row = 0; row < count; ++row) {
+    source.trellis->read((start + row) * wordsPerRow * 2,
+                         {reinterpret_cast<uint8_t *>(words.data()), words.size() * 2});
+    // The GLOBAL row, not the row within this shard: a head straddles shards, so a
+    // shard-local row would silently read another head's bias.
+    const uint64_t globalRow = source.globalRowBase + start + row;
+    exl3::NgramHead head{};
+    if (!exl3::ngramHeadFor(offsets.data(), sizes.data(), uint32_t(heads), globalRow, head))
+      throw GgufError("an n-gram table's row belongs to no hash head: " + rows.name);
+    const std::uint16_t *headBias = biasBits.data() + head.head * source.rowDim;
+    for (uint32_t i = 0; i < source.rowDim; ++i) bias[i] = exl3::fromHalf(headBias[i]);
+    exl3::decodeNgramRow(words.data(), source.rowDim, source.bits, bias.data(), decoded.data());
+    uint8_t *destination = to + row * span;
+    for (uint64_t i = 0; i < wanted; ++i) {
+      const std::uint16_t bits = roundBfloat16(decoded[first + i]);
       std::memcpy(destination + 2 * i, &bits, 2);
     }
   }
@@ -628,6 +710,7 @@ void readSourceRows(const gguf::TensorRows &rows, uint64_t start, uint64_t run, 
   case RowReader::ScaledFloat8: scaleFloat8Rows(rows, start, run, column, span, out, read); break;
   case RowReader::Exl3: readExl3Rows(rows, start, run, column, span, out); break;
   case RowReader::Exl3Rings: readExl3RingRows(rows, start, run, column, span, out); break;
+  case RowReader::Exl3Ngram: readExl3NgramRows(rows, start, run, column, span, out); break;
   }
 }
 

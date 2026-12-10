@@ -24,11 +24,13 @@
 #include "TestChecks.hpp"
 #include "model/GgufImage.hpp"
 #include "model/Exl3Codec.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
 #include "model/GgufPreparation.hpp"
 #include "model/WeightSource.hpp"
 
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -342,6 +344,96 @@ int main(int argc, char **argv) {
   }
 
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // The n-gram reader end to end: tensors a real SafetensorsCheckpoint opens, two
+  // hash heads with distinct biases, and the values the reference says come out.
+  // decodeNgramRow and ngramHeadFor are each tested on their own; this is the
+  // reader that stitches them, and the place a shard-local row or one head's bias
+  // for another's would surface as wrong bytes rather than an exception.
+  // ---------------------------------------------------------------------------
+  if (argc > 4) {
+    const std::filesystem::path directory(argv[4]);
+    const splash::model::SafetensorsCheckpoint checkpoint(directory);
+    auto &trellis = checkpoint.require("trellis");
+    auto &bias = checkpoint.require("bias");
+    auto &offsets = checkpoint.require("offsets");
+    auto &sizes = checkpoint.require("sizes");
+    require(trellis.dtype == "I16" && bias.dtype == "F16" && offsets.dtype == "I64",
+            "the reader fixture's tensors are not the dtypes the reader expects");
+    require(trellis.shape.size() == 2 && trellis.shape[1] == 65, "the reader fixture's trellis is not [rows, 65]");
+    const std::uint64_t rowCount = trellis.shape[0];
+    // The sidecar's geometry first: the source's row_dim, bits and global base all
+    // come from it, and the base in particular must be set before the source is
+    // built rather than after.
+    std::ifstream side(directory.parent_path() / (directory.stem().string() + ".expected"), std::ios::binary);
+    std::int32_t sideDim = 0, sideBits = 0;
+    std::int64_t base = 0;
+    side.read(reinterpret_cast<char *>(&sideDim), 4);
+    side.read(reinterpret_cast<char *>(&sideBits), 4);
+    side.read(reinterpret_cast<char *>(&base), 8);
+    require(sideDim == 128 && sideBits == 8, "the sidecar disagrees with the fixture's geometry");
+    const std::uint32_t rowDim = 128, bits = 8;
+
+    gm::gguf::TensorRows rows;
+    rows.name = "ngram";
+    rows.type = kQuantFormats[GGUF_FMT_BF1664].ggml_type;
+    rows.rows = rowCount;
+    rows.rowBytes = std::uint64_t(rowDim) * 2;
+    // The base is what makes this test mean anything: with 0, a reader that used
+    // the row's position within its shard would compute the same number and pass.
+    // Here the fixture's heads sit around 1,250,028, so a shard-local row falls in
+    // no head and the reader refuses rather than returning row 0's bias.
+    rows.exl3 = gm::gguf::Exl3Source{&trellis, nullptr, nullptr, std::uint32_t(rowCount), rowDim, bits, nullptr, &bias,
+                                 &offsets, &sizes, rowDim, std::uint64_t(base)};
+    std::vector<std::int32_t> owners(rowCount);
+    side.read(reinterpret_cast<char *>(owners.data()), owners.size() * 4);
+    std::vector<float> want(std::size_t(rowCount) * rowDim);
+    side.read(reinterpret_cast<char *>(want.data()), want.size() * 4);
+
+    // Read one row at a time, as a streamed table does, rather than the whole slab:
+    // SafetensorsTarget refuses a window that is not whole rows, and a reader that
+    // only worked for a whole table would not survive streaming.
+    // Through readRepackRows rather than the reader directly: the readers are
+    // file-local, and going through the public entry also exercises the dispatch
+    // that tells an n-gram table from a token table's, which is the part that would
+    // otherwise go untested until a model loaded.
+    gm::gguf::Repack repack;
+    repack.format = GGUF_FMT_BF1664;
+    repack.rows = rowCount;
+    repack.columns = rowDim;
+    repack.sources.push_back(rows);
+
+    std::vector<std::uint8_t> got(std::size_t(rowCount) * rows.rowBytes);
+    for (std::uint64_t row = 0; row < rowCount; ++row) {
+      std::vector<std::uint8_t> one(rows.rowBytes);
+      gm::readRepackRows(repack, row, 1, one.data());
+      std::memcpy(got.data() + std::size_t(row) * rows.rowBytes, one.data(), rows.rowBytes);
+    }
+
+    // The BF16 the reader wrote, against the reference's floats. BF16 carries eight
+    // mantissa bits, so agreement is to BF16's resolution rather than exact.
+    float worst = 0.0F;
+    for (std::uint64_t row = 0; row < rowCount; ++row) {
+      for (std::uint32_t i = 0; i < rowDim; ++i) {
+        std::uint16_t bits16{};
+        std::memcpy(&bits16, got.data() + std::size_t(row) * rows.rowBytes + 2 * i, 2);
+        float value = 0.0F;
+        std::uint32_t pattern = std::uint32_t(bits16) << 16;
+        std::memcpy(&value, &pattern, 4);
+        const float expected = want[std::size_t(row) * rowDim + i];
+        worst = std::max(worst, std::fabs(value - expected) / std::max(1e-6F, std::fabs(expected)));
+      }
+    }
+    require(worst < 1e-2F, "the n-gram reader's rows differ from the reference's by " + std::to_string(worst));
+
+    // And the head each row resolved to: row 3 belongs to head 1, so a reader that
+    // used a shard-local row or head 0's bias throughout would fail above -- this
+    // says so by name rather than only as a number.
+    require(owners[2] == 1 && owners[0] == 0 && base != 0, "the fixture's heads or base are not the ones this checks");
+    std::cout << "the n-gram reader: " << rowCount << " rows over 2 heads, worst relative difference " << worst
+              << "\n";
+  }
+
   std::cout << "RowReader::Exl3 writes the repack's rows\n";
   return 0;
 }

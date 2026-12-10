@@ -116,6 +116,26 @@ struct Exl3Source {
   // last so a source that has it says so by this being set rather than by suh
   // being absent.
   const SourceTensor *signs = nullptr;
+  // The n-gram (PLE) table's rows, a third sub-format again: each row is one ring
+  // of `rowDim` positions at `bits` bits, decoded by decodeNgramRow with no
+  // Hadamard and no signs, then the hash head's row of `ngramBias` added back.
+  // `ngramOffsets` and `ngramVocabSizes` say which head a row belongs to.
+  // Added last, as signs was, so a source that has n-grams says so by this being
+  // set rather than by suh and signs both being absent.
+  //
+  // layer_multipliers is deliberately not here. Qwen4Exp.cpp:116,156,182 already
+  // reads it in the PLE hash path, and applying it again to the rows would scale
+  // every row twice with no shape noticing.
+  const SourceTensor *ngramBias = nullptr;     // [heads, rowDim] F16
+  const SourceTensor *ngramOffsets = nullptr;  // [heads] I64
+  const SourceTensor *ngramVocabSizes = nullptr; // [heads] I64
+  uint32_t rowDim = 0;                         // positions in one ring
+  // The GLOBAL row of this source's row 0. A table is concatenated from shards and
+  // a shard's rows are identified by their global row, not their row within the
+  // shard: shards split at a fixed count (1,250,028 for Qwen4-35B-A3B) that does
+  // not divide the heads, so a head straddles shards and a shard-local row would
+  // pick the wrong head for every row past the first.
+  uint64_t globalRowBase = 0;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.
