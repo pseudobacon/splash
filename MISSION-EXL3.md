@@ -192,11 +192,24 @@ Also still open:
 
 - **MTP**: keep Splash's existing RadixArk DFlash2 draft; do not convert
   `mtp4.safetensors`.
-- **The PLE table's size**: 20.8 GiB in EXL3 against 10.73 GiB in what Splash
-  serves today. Its *geometry* matches what Splash streams (128 shards x
-  1,250,028 rows x 128 dims), so it maps rather than being a new sub-project — but
-  that is a 2x memory difference on a streamed table. The user has said SSD
-  utilisation is not a concern and that performance and accuracy are. Undecided.
+- **The PLE table's precision, and the choice it forces.** Its geometry matches
+  what Splash streams (128 shards x 1,250,028 rows x 128 dims), so it maps rather
+  than being a new sub-project. But the size difference is *quantisation*, not
+  container: measured from the headers,
+
+  | n-gram table | bits per dimension | size |
+  | --- | --- | --- |
+  | EXL3 | **8.12** (65 int16 per row) | 19.37 GiB |
+  | MLX, what Splash serves today | **4.50** (16 u32 + 2 bf16 scales + 2 bf16 biases) | 10.73 GiB |
+
+  So EXL3's table is *higher* precision than Splash's natural path, and this is
+  the opposite of the experts: there the concern was 4-bit into 4-bit, here it is
+  8-bit down to 4-bit. Following the existing route would quietly halve the table's
+  precision. Holding it at 8-bit instead doubles the bytes streamed per lookup,
+  which is decode bandwidth, not disk space. The user has said SSD utilisation is
+  not a concern and that performance and accuracy are — so this is a real choice
+  between them, not a free one. **Undecided, and it should be decided before the
+  table is implemented, not after.**
 - **End-to-end validation** has never happened. Nothing here has loaded a
   checkpoint; every claim is unit-level against the Python reference.
 
@@ -302,3 +315,34 @@ The files the codec was written from:
 It is MIT; re-clone with
 `git clone https://github.com/turboderp-org/exllamav3 && git checkout ca5270c4`.
 It was in /tmp until 9 Dec and has been moved here so a reboot cannot take it.
+## TODO, in the order I would take them
+
+Numbered so they can be picked up individually. "Verified" means measured, not
+asserted; nothing below has been verified against a running model.
+
+1. **Decide the PLE table's precision** — 8-bit as EXL3 stores it, or 4-bit as
+   Splash streams today. See above. Cheap to decide, expensive to reverse.
+2. **The F16 planning sites**, in this order, because the first has a provably
+   lossless path and the last does not:
+   - the `require` sites whose target is F32 (`WidenToFloat32` already handles
+     F16 correctly, so these are dtype-list changes plus the right `ggml` type);
+   - `floatSegment`, which ends in `NarrowToBfloat16` — it throws rather than
+     rounds, so the failure is safe but the fix is to give F16 an F32 route;
+   - `stored()`, `normWeight`'s `Conversion::None` and `embedding`, which copy
+     BF16 *as stored* and have **no lossless F16 landing**. This is the design
+     question; do not guess at it.
+3. **`decodeEmbedRow` parameterised** from `(kRingDim = 256, kBits = 6)` to the
+   table's `(128, 8)`, plus its `[16, 128]` head bias. Depends on 1.
+4. **Routed-expert naming** through `sectionExperts`, the `mlp.experts.<e>` path.
+5. **`model-check` reporting `quantizable_weights`** on the EXL3 checkpoint — the
+   milestone that says planning succeeds. Still the nearest measurable goal.
+6. **Run the oracle** (`run-oracle.sh`, written and unstarted). This is the first
+   time this branch's load path meets a real model, and the only way to know
+   whether the twelve commits broke Qwen4-35B-A3B.
+7. **End-to-end EXL3 validation** — the stated success bar: greedy agreement with
+   mlxl3 on a fixed prompt set, plus perplexity within tolerance. Needs a working
+   load, so it comes after 1-5.
+
+Not TODO, deliberately: MTP is settled (keep Splash's RadixArk DFlash2 draft, do
+not convert `mtp4.safetensors`), and the shader sweeps are not — no `.metal` file
+was touched, so they cannot catch anything this port changed.
