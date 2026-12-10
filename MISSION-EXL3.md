@@ -205,11 +205,14 @@ Also still open:
   So EXL3's table is *higher* precision than Splash's natural path, and this is
   the opposite of the experts: there the concern was 4-bit into 4-bit, here it is
   8-bit down to 4-bit. Following the existing route would quietly halve the table's
-  precision. Holding it at 8-bit instead doubles the bytes streamed per lookup,
-  which is decode bandwidth, not disk space. The user has said SSD utilisation is
-  not a concern and that performance and accuracy are — so this is a real choice
-  between them, not a free one. **Undecided, and it should be decided before the
-  table is implemented, not after.**
+  precision; holding it at 8-bit doubles the bytes streamed per lookup, which is
+  decode bandwidth rather than disk space.
+
+  **Decided: keep the table at the precision the model provides.** No
+  downconversion to 4 bits. The cost is accepted knowingly — roughly twice the
+  bytes streamed per lookup against the checkpoint Splash serves today — because
+  halving the table's precision silently is the worse of the two, and would only
+  show up as perplexity drift rather than as anything a test could name.
 - **End-to-end validation** has never happened. Nothing here has loaded a
   checkpoint; every claim is unit-level against the Python reference.
 
@@ -317,11 +320,13 @@ It is MIT; re-clone with
 It was in /tmp until 9 Dec and has been moved here so a reboot cannot take it.
 ## TODO, in the order I would take them
 
-Numbered so they can be picked up individually. "Verified" means measured, not
-asserted; nothing below has been verified against a running model.
+Numbered so they can be picked up individually, and each is also a tracked item
+in the agent's task list. "Verified" means measured, not asserted; nothing below
+has been verified against a running model.
 
-1. **Decide the PLE table's precision** — 8-bit as EXL3 stores it, or 4-bit as
-   Splash streams today. See above. Cheap to decide, expensive to reverse.
+1. ~~Decide the PLE table's precision~~ — **DONE: keep it as the model provides
+   it, at the precision EXL3 stores it.** No downconversion. See above for the
+   bandwidth cost that was accepted to get there.
 2. **The F16 planning sites**, in this order, because the first has a provably
    lossless path and the last does not:
    - the `require` sites whose target is F32 (`WidenToFloat32` already handles
