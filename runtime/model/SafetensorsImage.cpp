@@ -349,24 +349,36 @@ public:
     };
     rejectExtraScales(name);
     std::vector<TensorRows> parts;
+    uint64_t rowsSoFar = 0;
     for (const std::string &module : modules) {
-      const SourceTensor &codes = checkpoint_.require(module + ".weight");
-      if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
-      const uint64_t rows = codes.shape.front();
-      if (codes.dtype == "F8_E4M3") {
-        rejectExtraScales(module);
-        parts.push_back(scaledFloat8Rows(module, rows, columns, scale));
-      } else if (const std::optional<TensorRows> quantizedRows = quantized(module, rows, columns)) {
-        parts.push_back(*quantizedRows);
+      // An EXL3 checkpoint stores a table's shards as trellis codes rather than
+      // weights, and its rows are decoded when they are read. holdsModule already
+      // accepts either, so pleTableModules enumerates both kinds; what differed was
+      // only this lookup.
+      if (const SourceTensor *trellis = checkpoint_.find(module + ".trellis")) {
+        const std::optional<TensorRows> ngram = exl3NgramRows(module, *trellis, columns, rowsSoFar);
+        if (!ngram) throw WeightStoreError("an EXL3 n-gram table's rows could not be prepared: " + module);
+        parts.push_back(*ngram);
       } else {
-        const SourceTensor &values = require(module + ".weight", {"BF16", "F16"}, {rows, columns});
-        parts.push_back(this->rows(module, values, values.dtype == "BF16" ? ggml::kBF16 : ggml::kF16, rows,
-                                   columns * 2));
+        const SourceTensor &codes = checkpoint_.require(module + ".weight");
+        if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
+        const uint64_t rows = codes.shape.front();
+        if (codes.dtype == "F8_E4M3") {
+          rejectExtraScales(module);
+          parts.push_back(scaledFloat8Rows(module, rows, columns, scale));
+        } else if (const std::optional<TensorRows> quantizedRows = quantized(module, rows, columns)) {
+          parts.push_back(*quantizedRows);
+        } else {
+          const SourceTensor &values = require(module + ".weight", {"BF16", "F16"}, {rows, columns});
+          parts.push_back(this->rows(module, values, values.dtype == "BF16" ? ggml::kBF16 : ggml::kF16, rows,
+                                     columns * 2));
+        }
       }
       // FP8 and BF16 share a destination type but only FP8 applies the scale.
       if (parts.back().type != parts.front().type || parts.back().float8RowBytes != parts.front().float8RowBytes)
         throw WeightStoreError(module + " is in another format than the table's first module");
       holdScale(parts.back());
+      rowsSoFar += parts.back().rows;
     }
     if (!parts.front().float8RowBytes) unitScale(scale);
     uint64_t rows = 0;
@@ -381,6 +393,59 @@ public:
     if (stream)
       streamedRows_ = gguf::StreamedRows{modules.front(), 0, 0, rows, static_cast<uint32_t>(rowBytes),
                                          gguf_format_of(parts.front().type), columns};
+  }
+
+  // An EXL3 n-gram table's shard as BF16_64 rows, decoded when they are read
+  // rather than stored. Its trellis is [rows, 1 + rowDim*bits/16] uint16 words:
+  // the row's own float16 scale in its first word and its tail-biting ring behind
+  // it. rowDim is the table's width, so bits follows from the word count --
+  // (65 - 1) * 16 / 128 is 8 -- and __metadata__'s row_dim and K confirm it rather
+  // than being the only source, since a shape that disagrees with the metadata is
+  // a checkpoint that does not describe itself.
+  //
+  // `rowsSoFar` is this shard's first GLOBAL row. A table is concatenated from
+  // shards and heads straddle them, so the reader needs the global row to pick a
+  // head's bias; a shard-local one would silently read another head's bias for
+  // every row past the first shard.
+  std::optional<TensorRows> exl3NgramRows(const std::string &module, const SourceTensor &trellis, uint64_t columns,
+                                          uint64_t rowsSoFar) const {
+    if (trellis.dtype != "I16" || trellis.shape.size() != 2 || !columns || columns % 16)
+      throw WeightStoreError("an EXL3 n-gram table's trellis does not match its rows: " + module);
+    const uint64_t rows = trellis.shape[0], wordsPerRow = trellis.shape[1];
+    if (wordsPerRow < 2) throw WeightStoreError("an EXL3 n-gram row holds no ring: " + module);
+    const uint64_t streamBits = (wordsPerRow - 1) * 16;
+    if (streamBits % columns) throw WeightStoreError("an EXL3 n-gram ring is not a whole number of positions: " + module);
+    const uint32_t bits = uint32_t(streamBits / columns);
+    if (bits < 1 || bits > 8) throw WeightStoreError("an EXL3 n-gram ring's bits must be 1 to 8: " + module);
+
+    const auto metadata = checkpoint_.metadata();
+    if (const auto found = metadata.find("row_dim"); found != metadata.end() && found->second != std::to_string(columns))
+      throw WeightStoreError("an EXL3 n-gram table's row_dim disagrees with its width: " + module);
+    if (const auto found = metadata.find("K"); found != metadata.end() && found->second != std::to_string(bits))
+      throw WeightStoreError("an EXL3 n-gram table's K disagrees with its trellis: " + module);
+
+    // The heads live beside the shards, under the stem the shard number was cut from.
+    const std::size_t shardAt = module.rfind("shard_");
+    if (shardAt == std::string::npos) throw WeightStoreError("an EXL3 n-gram module is not a shard: " + module);
+    const std::string stem = module.substr(0, shardAt);
+    const SourceTensor *offsets = checkpoint_.find(stem + "head_offsets");
+    if (!offsets || offsets->dtype != "I64" || !offsets->bytes || offsets->bytes % 8)
+      throw WeightStoreError("an EXL3 n-gram table's heads are not described: " + module);
+    const uint64_t heads = offsets->bytes / 8;
+    require(stem + "head_vocab_sizes", {"I64"}, {heads});
+    const SourceTensor &bias = require(stem + "head_bias", {"F16"}, {heads, columns});
+
+    TensorRows source;
+    source.name = module;
+    source.type = kQuantFormats[GGUF_FMT_BF1664].ggml_type;
+    source.offset = trellis.offset;
+    source.rows = rows;
+    source.rowBytes = ggufRowBytes(kQuantFormats[GGUF_FMT_BF1664], columns);
+    source.file = trellis.file;
+    source.exl3 = gguf::Exl3Source{&trellis, nullptr, nullptr, uint32_t(rows), uint32_t(columns), bits, nullptr,
+                                   &bias, offsets, &checkpoint_.require(stem + "head_vocab_sizes"),
+                                   uint32_t(columns), rowsSoFar};
+    return source;
   }
 
   // A table module's E4M3 values [rows, columns] as the BF16 rows the writer
