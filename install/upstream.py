@@ -1011,6 +1011,42 @@ def _weight_files(repo, prefix="", exclude=None):
         names = {"model.safetensors"} if holds else set()
     else:
         raise models.ModelError("model has no safetensors checkpoint")
+    # An index is a claim about where tensors live, and a converter's may omit a
+    # file it wrote. EXL3's Qwen4-35B-A3B keeps its PLE table -- 128 trellis shards
+    # and the heads' four buffers -- in ngram_embedding.safetensors and lists none
+    # of it: the index names six `ple.` tensors, all of them norms and projections
+    # in model-00001, and no ngram_embedding, shard_ or head_bias at all. Trusting
+    # the index alone therefore leaves the table unlinked, and the engine then asks
+    # for a shard that was never installed -- "missing source tensor:
+    # ...ngram_embedding.shards.0.weight", which reads like a naming bug and is not.
+    #
+    # So a root safetensors file the index did not name is read for itself when the
+    # index was the source, and counted if it holds a tensor the caller wants. A
+    # safetensors header is a few kilobytes of JSON in front of its data, so this
+    # costs no model's worth of I/O even on a bundle whose tables are tens of
+    # gigabytes. A prefix asks for one thing and is answered only when the index
+    # named nothing; with no prefix the caller wants every shard but the tower's,
+    # and an omitted file holding one of those belongs among them.
+    if "model.safetensors.index.json" in repo.files and (
+        not prefix or not names
+    ):  # the index was consulted above
+        for name in sorted(repo.files):
+            if "/" in name or not name.endswith(".safetensors") or name in names:
+                continue
+            try:
+                tensors = _safetensors_tensors(repo, name)
+            except models.ModelError:
+                # A file the index did not name whose header will not read is not a
+                # candidate for linking. Refusing the model over a file the index
+                # already declined to mention would be worse than ignoring it, and
+                # a repository that keeps a placeholder of that name is not a
+                # reason to serve nothing.
+                continue
+            if prefix:
+                if any(tensor.startswith(prefix) for tensor in tensors):
+                    names.add(name)
+            elif any(not (exclude and tensor.startswith(exclude)) for tensor in tensors):
+                names.add(name)
     if unusable := sorted(
         name
         for name in names
