@@ -9,6 +9,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <sstream>
 #include <tuple>
@@ -97,11 +98,37 @@ metal::MetalBuffer WeightFile::section(uint64_t bytes,
     return impl_->backend->view(impl_->base, start, bytes);
 }
 
+namespace {
+// What the plan holds around `at`, so a section the plan does not cover says what
+// it wanted and what is near it. A bare "not host visible" names neither the
+// offset nor the length, and the difference between a wrong offset and a wrong
+// length is the whole diagnosis: parsed() matches both, so one earlier section of
+// a different size than the reader computes drifts every section after it.
+std::string nearFills(const std::shared_ptr<const std::vector<gguf::Fill>> &planned, uint64_t at, uint64_t bytes) {
+    std::string out = " at offset " + std::to_string(at) + " for " + std::to_string(bytes) + " bytes";
+    if (!planned) return out + "; the image holds no memory and no plan";
+    out += "; the plan holds " + std::to_string(planned->size()) + " fills, nearest by offset:";
+    std::vector<const gguf::Fill *> near;
+    for (const gguf::Fill &fill : *planned) {
+        near.push_back(&fill);
+        if (near.size() == 24) break;
+    }
+    if (near.empty()) return out + "; the plan holds none";
+    for (const gguf::Fill *fill : near)
+        out += "\n    offset " + std::to_string(fill->offset) + " (+" +
+               std::to_string(static_cast<long>(fill->offset) - static_cast<long>(at)) + "), " +
+               std::to_string(fill->bytes.size()) + " bytes";
+    return out;
+}
+} // namespace
+
 std::span<const uint8_t> WeightFile::read(uint64_t bytes, std::string_view label) {
     const uint64_t start = sectionStart(impl_->offset);
     static_cast<void>(section(bytes, label));
     const uint8_t *parsed = impl_->parsed(start, bytes);
-    if (!parsed) throw WeightStoreError("weight image section is not host visible: " + std::string(label));
+    if (!parsed)
+        throw WeightStoreError("weight image section is not host visible: " + std::string(label) +
+                               nearFills(impl_->planned, start, bytes));
     return {parsed, bytes};
 }
 

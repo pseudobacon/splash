@@ -1077,6 +1077,12 @@ uint64_t convertedBytes(const TensorRows &source, Conversion conversion, uint64_
   case Conversion::NarrowToBfloat16: return source.type == ggml::kF16 ? sourceBytes : sourceBytes / 2;
   case Conversion::WidenToFloat32: return sourceBytes * 2;
   case Conversion::CenteredNorm: case Conversion::TransposeToFloat32: case Conversion::Decay:
+    // All three emit F32 whatever the source's width: centeredNorm, transposeToFloat32
+    // and gdnDecay each write four bytes per value unconditionally. A 16-bit source
+    // therefore doubles and an F32 source neither grows nor shrinks. An EXL3 checkpoint
+    // stores its norms as float16 where the BF16 ones are bfloat16, so an F16 source
+    // reaches this path and doubles like BF16; sizing it at two bytes per value would
+    // leave the section holding half of what the conversion writes into it.
     return source.type == ggml::kBF16 || source.type == ggml::kF16 ? sourceBytes * 2 : sourceBytes;
   case Conversion::DequantizeToFloat32: {
     const uint64_t columns = decodedColumns(source);
