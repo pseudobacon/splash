@@ -262,7 +262,8 @@ void readExl3RingRows(const gguf::TensorRows &rows, uint64_t start, uint64_t cou
   if (!rings || source.columns % kRingDim || source.trellis->shape.size() != 2 ||
       source.trellis->shape[0] != source.rows || source.trellis->shape[1] != rings * wordsPerRing)
     throw GgufError("an EXL3 table's rings do not match its rows: " + rows.name);
-  if (rows.type != ggml::kBF16) throw GgufError("a ring-quantized EXL3 table reads as BF16: " + rows.name);
+  if (rows.type != kQuantFormats[GGUF_FMT_BF1664].ggml_type)
+    throw GgufError("a ring-quantized EXL3 table reads as BF16_64: " + rows.name);
   if (column % 2 || span == 0 || span % 2 || column + span > source.columns * 2)
     throw GgufError("a ring-quantized EXL3 table's window is not whole BF16 values: " + rows.name);
   const uint64_t first = column / 2, wanted = span / 2;

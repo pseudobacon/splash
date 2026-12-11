@@ -854,9 +854,16 @@ private:
     require(module + ".signs", {"F16"}, {rings, 256});
     TensorRows source;
     source.name = module;
-    source.type = ggml::kBF16;
+    // BF16_64 rather than BF16, for two reasons that are both measured. A table
+    // whose rows are decoded rather than copied goes through nativeFormat, and
+    // safetensorsFormat refuses GGUF_FMT_BF16 -- quant_loader_format names BF16_64
+    // and F16_64 but not BF16 -- so a BF16 ring table was refused as "not a format
+    // the loader builds" however correctly it decoded. And the gather does not care:
+    // the format table instantiates bf1664 as GgufEmbedBF16, the same kernel, so the
+    // bytes stay flat BF16. ggufRowBytes gives the same 4096 for 2048 columns.
+    source.type = kQuantFormats[GGUF_FMT_BF1664].ggml_type;
     source.rows = rows;
-    source.rowBytes = columns * 2;
+    source.rowBytes = ggufRowBytes(kQuantFormats[GGUF_FMT_BF1664], columns);
     source.exl3 = gguf::Exl3Source{&trellis, nullptr, nullptr, uint32_t(rows), uint32_t(columns), bits, &signs};
     return source;
   }

@@ -216,9 +216,12 @@ int main(int argc, char **argv) {
     repack.columns = columns;
     gg::TensorRows source;
     source.name = "embed_tokens";
-    source.type = gm::ggml::kBF16;
+    // BF16_64, as the planner now types it: a decoded table goes through
+    // nativeFormat, and safetensorsFormat refuses GGUF_FMT_BF16. The bytes the
+    // reader writes are plain BF16 either way -- bf1664's gather is bf16's kernel.
+    source.type = kQuantFormats[GGUF_FMT_BF1664].ggml_type;
     source.rows = rows;
-    source.rowBytes = columns * 2;
+    source.rowBytes = columns / 64 * 128;
     source.exl3 = Exl3Source{&trellis, nullptr, nullptr, rows, columns, bits, &signs};
     repack.sources.push_back(source);
 
