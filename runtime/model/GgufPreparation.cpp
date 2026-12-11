@@ -391,9 +391,17 @@ void readExl3Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
   const gguf::Exl3Source &source = rows.exl3;
   if (!source.trellis || !source.suh || !source.svh)
     throw GgufError("an EXL3 tensor is missing a piece of its weights: " + rows.name);
-  if (source.rows != rows.rows)
-    throw GgufError(rows.name + ": its EXL3 source holds " + std::to_string(source.rows) + " rows, the repack " +
-                    std::to_string(rows.rows));
+  // A segmented module's repack holds a WINDOW of its tensor's rows, not all of
+  // them. floatSegment splits one module into two float segments -- the QSA
+  // indexer's index_qk_proj is queries then the sink's row, 512 and 128 of 640
+  // here -- and the source it builds still describes the whole tensor, because
+  // quantized() is called with allRows. So the source's rows BOUND the window
+  // rather than equalling it: asking for equality refused the halves of a module
+  // that had been planned correctly, while start already carries rows.first into
+  // rowsToAf4g64.
+  if (rows.first + rows.rows > source.rows)
+    throw GgufError(rows.name + ": its EXL3 source holds " + std::to_string(source.rows) + " rows and the repack " +
+                    "asks for " + std::to_string(rows.rows) + " starting at " + std::to_string(rows.first));
   const uint64_t firstColumn = column / format.block_bytes * format.block_elements;
   const uint64_t columns = span / format.block_bytes * format.block_elements;
   if (firstColumn + columns > source.columns)
