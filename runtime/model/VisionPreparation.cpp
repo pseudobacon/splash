@@ -1,5 +1,6 @@
 #include "model/VisionPreparation.hpp"
 #include "model/Bfloat16.hpp"
+#include "model/Exl3Codec.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
@@ -54,6 +55,10 @@ GgufPlaneBytes q8Planes(const Section &s) { return ggufPlaneBytes(kQuantFormats[
 struct Staging {
   std::vector<uint8_t> source;
   std::vector<uint16_t> values;
+  // An EXL3 input's pieces as read, its scales widened, and one decoded
+  // 128-row strip.
+  std::vector<uint8_t> exl3Trellis, exl3Suh, exl3Svh;
+  std::vector<float> exl3SuhWide, exl3SvhWide, exl3Strip;
 };
 
 // The tasks that write a Q8_0 matrix's planes from its rows' blocks, in
@@ -145,6 +150,63 @@ void addSectionTasks(uint8_t *image, const Section &s, uint32_t pixels,
   }
 }
 
+// The tasks that write a section whose inputs are EXL3 trellis tensors: one
+// task per input, which reads the input's pieces once and decodes its rows a
+// 128-row strip at a time -- Exl3Codec's decodeRotatedRows and reconstructRows,
+// the decode the LM's own EXL3 path runs -- rounding each value to BF16 with
+// roundBfloat16 as the image stores them. Not the LM's af4g64 requantization:
+// the tower's kernels read BF16.
+//
+// The decode's rows and columns can exceed the section's (a quantization pads
+// a matrix to whole 128x128 tiles, an MLP's 4304-row up-projection to 4352),
+// and the Hadamard mixes a tile's padding with the tensor's own last tile, so
+// the decoded padding is not zero and is dropped, not written: the section's
+// rows [0, rows) and columns [0, columns) only. A written row's padded columns
+// are zero; padded rows are not written (writeVision's extents zero them).
+void addExl3Tasks(uint8_t *image, const Section &s, std::vector<std::function<void(Staging &)>> &tasks) {
+  const auto parts = static_cast<uint32_t>(s.inputs.size());
+  const uint32_t partRows = s.rows / parts;
+  for (uint32_t part = 0; part < parts; ++part) {
+    tasks.push_back([&s, image, part, partRows](Staging &staging) {
+      const Input &in = s.inputs[part];
+      const Exl3Tensor &x = *in.exl3;
+      if (!x.trellis.file || !x.suh.file || !x.svh.file || x.bits < 1 || x.bits > 8)
+        throw WeightStoreError("an EXL3 vision tensor is missing a piece or holds an impossible width: " + in.name);
+      // The pieces, read once for the input's whole decode.
+      if (staging.exl3Trellis.size() < x.trellis.bytes) staging.exl3Trellis.resize(x.trellis.bytes);
+      x.trellis.read(0, std::span(staging.exl3Trellis).first(x.trellis.bytes));
+      if (staging.exl3Suh.size() < x.suh.bytes) staging.exl3Suh.resize(x.suh.bytes);
+      x.suh.read(0, std::span(staging.exl3Suh).first(x.suh.bytes));
+      if (staging.exl3Svh.size() < x.svh.bytes) staging.exl3Svh.resize(x.svh.bytes);
+      x.svh.read(0, std::span(staging.exl3Svh).first(x.svh.bytes));
+      staging.exl3SuhWide.resize(x.columns);
+      staging.exl3SvhWide.resize(x.rows);
+      const uint16_t *suh = reinterpret_cast<const uint16_t *>(staging.exl3Suh.data());
+      const uint16_t *svh = reinterpret_cast<const uint16_t *>(staging.exl3Svh.data());
+      for (uint32_t i = 0; i < x.columns; ++i) staging.exl3SuhWide[i] = exl3::fromHalf(suh[i]);
+      for (uint32_t i = 0; i < x.rows; ++i) staging.exl3SvhWide[i] = exl3::fromHalf(svh[i]);
+      // The input writes rows [part * partRows, (part + 1) * partRows) of the
+      // section, the decode's own rows [0, partRows) beneath them.
+      auto *output =
+          reinterpret_cast<uint16_t *>(image + s.offset) + uint64_t(part) * partRows * s.storedColumns;
+      staging.exl3Strip.resize(size_t(128) * x.columns);
+      for (uint32_t stripRow = 0; stripRow < partRows; stripRow += 128) {
+        const uint32_t count = std::min(128u, partRows - stripRow);
+        exl3::decodeRotatedRows(reinterpret_cast<const int16_t *>(staging.exl3Trellis.data()), x.rows, x.columns,
+                                x.bits, stripRow, stripRow + 128, staging.exl3Strip.data());
+        exl3::reconstructRows(staging.exl3Strip.data(), 128, x.columns, staging.exl3SuhWide.data(),
+                              staging.exl3SvhWide.data() + stripRow);
+        for (uint32_t r = 0; r < count; ++r) {
+          const float *weights = staging.exl3Strip.data() + size_t(r) * x.columns;
+          uint16_t *to = output + uint64_t(stripRow + r) * s.storedColumns;
+          for (uint32_t c = 0; c < s.columns; ++c) to[c] = roundBfloat16(weights[c]);
+          std::fill_n(to + s.columns, s.storedColumns - s.columns, uint16_t{0});
+        }
+      }
+    });
+  }
+}
+
 } // namespace
 
 const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name) {
@@ -227,6 +289,7 @@ void writeVision(std::span<uint8_t> destination, const Plan &plan) {
   std::vector<std::function<void(Staging &)>> tasks;
   for (const auto &s : plan.sections) {
     if (s.q8Planes) addQ8Tasks(destination.data(), s, tasks);
+    else if (s.exl3) addExl3Tasks(destination.data(), s, tasks);
     else addSectionTasks(destination.data(), s, plan.patchSize * plan.patchSize, tasks);
   }
   std::vector<Staging> staging(loadThreads());

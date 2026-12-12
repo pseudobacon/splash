@@ -4,7 +4,9 @@
 // safetensors checkpoint or a GGUF mmproj (Qwen's in model/VisionLoader.cpp,
 // Inkling's in model/InklingVision.cpp), and its writer. A section is BF16
 // values: a BF16 tensor is copied; an F32 or F16 tensor is converted only
-// when every value is exactly a BF16, and loading fails otherwise. A
+// when every value is exactly a BF16, and loading fails otherwise. An EXL3
+// trellis input (Section::exl3) is decoded by model/Exl3Codec.hpp and rounded
+// to BF16, the whole-128-tile padding of its quantization dropped. A
 // projection's matrix whose inputs are all Q8_0 (an Inkling mmproj's) is that
 // Q8_0 tensor as a GGUF image holds one (model/GgufImageLayout.hpp): a
 // descriptor, then its plane0 and meta sections, each block's 32 codes and
@@ -14,6 +16,7 @@
 #include "model/WeightSource.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -44,10 +47,24 @@ inline constexpr std::string_view kCheckpointPrefixes[] = {"vision_tower.", "mod
 // block scales' inverses, .weight_scale_inv), or where it is missing.
 [[nodiscard]] const SourceTensor &checkpointTensor(const SafetensorsCheckpoint &checkpoint, const std::string &name);
 
-// A source tensor and the name it has in its file.
+// The packed pieces of one EXL3 trellis tensor (model/Exl3Codec.hpp decodes
+// them): its slab, [columns/16, rows/16, 16*bits] I16, and its two scale
+// vectors suh [columns] F16, one per input column, and svh [rows] F16, one
+// per output row. The decode's rows and columns can exceed a section's: a
+// quantization pads a matrix to whole 128x128 tiles.
+struct Exl3Tensor {
+  SourceTensor trellis;
+  SourceTensor suh;
+  SourceTensor svh;
+  uint32_t rows = 0, columns = 0, bits = 0;
+};
+
+// A source tensor and the name it has in its file, or, for an EXL3 trellis
+// input (exl3 set), its packed pieces; tensor is then unused.
 struct Input {
   std::string name;
   SourceTensor tensor;
+  std::optional<Exl3Tensor> exl3 = std::nullopt;
 };
 
 // A section of rows x columns values, stored as storedRows x storedColumns
@@ -69,6 +86,12 @@ struct Section {
   // Q8_0, of whole 64-row plane tiles and unpadded columns of whole blocks.
   bool projection = false;
   bool q8Planes = false;
+  // Its inputs are EXL3 trellis tensors (their exl3 set, tensor unused): the
+  // writer decodes them a 128-row strip at a time and rounds each value to
+  // BF16. The decode's rows and columns can exceed the section's; the padding
+  // is dropped, not written -- the Hadamard mixes it with the tensor's own
+  // last tile, so it is not zero.
+  bool exl3 = false;
 };
 
 // The header (magic, block count, file kind 0) in a 16 KiB block, then
