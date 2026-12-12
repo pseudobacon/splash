@@ -75,7 +75,7 @@ class Target:
 
     # The record's target_format: "mlx-affine" or "gguf".
     format: str
-    # The record's vision_format: "none", "safetensors" or "gguf".
+    # The record's vision_format: "none", "safetensors", "gguf" or "exl3".
     vision_format: str
     # The configuration the engine reads, the assembly's config.json: the MLX
     # repository's, or the one derived from the GGUF's metadata.
@@ -797,6 +797,19 @@ def gguf_target(repo, names, scratch, *, projector=None):
     return Target("gguf", vision_format, config, target, family, files)
 
 
+def _exl3(config):
+    """Whether config.json quantizes its weights with ExLlamaV3's EXL3
+    (quantization_config.quant_method "exl3"), whose vision tower holds its
+    matrices trellis-packed beside dense ones, which the engine decodes from
+    the same shards as an exl3 vision source."""
+    try:
+        with open(config, encoding="utf-8") as handle:
+            quantization = json.load(handle).get("quantization_config") or {}
+    except (OSError, ValueError):
+        return False
+    return quantization.get("quant_method") == "exl3"
+
+
 def mlx_target(repo, language_only, scratch):
     """The MLX target in repo, which serves images unless language_only or
     its family has no vision tower (family.vision), as _gguf_target's. Its
@@ -879,7 +892,10 @@ def mlx_target(repo, language_only, scratch):
             raise models.VisionError(str(error)) from None
         if not shards:
             raise models.VisionError(f"{repo.name} has no vision tower")
-        vision_format = "safetensors"
+        # An EXL3 checkpoint's tower is trellis-packed where it holds no dense
+        # tensor; the engine decodes it as an exl3 vision source, not as an
+        # affine safetensors one.
+        vision_format = "exl3" if _exl3(config) else "safetensors"
         try:
             check_model("mlx-affine", vision_format, config)
         except models.EngineRefusal as error:

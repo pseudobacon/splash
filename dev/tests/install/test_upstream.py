@@ -1614,6 +1614,41 @@ class UpstreamTest(unittest.TestCase):
             ):
                 self.prepare(selection(self.root, model, language_only=False))
 
+    def test_an_exl3_checkpoint_records_its_vision_format_as_exl3(self):
+        # An EXL3 checkpoint's tower is trellis-packed beside its dense
+        # tensors; the installer records the vision source as exl3, which the
+        # engine decodes, not as an affine safetensors source, which refuses
+        # the trellis. The engine's model-check takes the declaration; the
+        # tower's files are the check's, patched out here as everywhere in
+        # these fixtures.
+        def exl3(root):
+            mlx_target(root, DENSE)
+            (root / "model.safetensors").unlink()
+            shards = {
+                "vision_tower.blocks.0.attn.qkv.weight": "model-00001-of-00002.safetensors",
+                "language_model.lm_head.weight": "model-00002-of-00002.safetensors",
+            }
+            (root / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": shards})
+            )
+            for name in set(shards.values()):
+                (root / name).write_text(name)
+            (root / "preprocessor_config.json").write_text(json.dumps(PROCESSOR))
+            config = json.loads((root / "config.json").read_text())
+            config.pop("quantization", None)
+            config["quantization_config"] = {"quant_method": "exl3", "codebook": "mul1"}
+            (root / "config.json").write_text(json.dumps(config))
+
+        fake = fake_hub(self, self.cache)
+        fake.publish(MODEL, "a" * 40, exl3)
+        chosen = selection(self.root, language_only=False)
+        self.prepare(chosen)
+        self.assertEqual(assembly.verify(chosen.link)["vision_format"], "exl3")
+        self.assertEqual(
+            sorted(p.name for p in (chosen.link / "vision").iterdir()),
+            ["model-00001-of-00002.safetensors"],
+        )
+
     def test_mlx_vision_reads_the_image_processor_of_processor_config(self):
         # Newer Transformers releases save no preprocessor_config.json: the
         # image processor's configuration is an object of processor_config.json,
