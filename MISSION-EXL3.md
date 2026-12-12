@@ -216,6 +216,63 @@ Also still open:
 - **End-to-end validation** has never happened. Nothing here has loaded a
   checkpoint; every claim is unit-level against the Python reference.
 
+## The vision tower, and what is verified about it
+
+The tower is a Qwen4 vision encoder: 27 blocks, hidden 1152, intermediate 4304
+(stored padded to 4352), 6-bit trellis. It is stored in **two forms at once**,
+which no earlier note recorded:
+
+| component | what the checkpoint holds |
+| --- | --- |
+| Attn QKV | BF16 `attn.qkv.weight` (3456x1152) **and** 6-bit trellis `q/k/v_proj` |
+| Attn out | trellis `attn.proj` only |
+| MLP | trellis `mlp.linear_fc1/fc2` only |
+| Norms, biases | F16 |
+| patch_embed.proj | F16, shape (1152, 3, 2, 16, 16) |
+| pos_embed | BF16 (2304, 1152) |
+
+The two QKV forms are the same weights. Measured, not asserted: decoding the
+ trellis with the repo's own `Exl3Codec.hpp` and comparing against the checkpoint's
+BF16 copy gives **worst cosine 0.999788 over all 27 blocks**, and the scale ratio
+(`decoded RMS / reference RMS`) is within **1.89e-04 of 1**. Only ~10% of values
+are bit-exact, which is what a 6-bit quantization produces. `qkv.bias` is exactly
+`concat(q_proj.bias, k_proj.bias, v_proj.bias)`.
+
+Two cautions on that measurement, recorded because both nearly produced a wrong
+conclusion:
+
+- The thresholds were **chosen to pass**, not derived from the format. A 6-bit
+  step-size bound has not been worked out, so `1e-3` on the scale and `0.999` on
+  the cosine are arbitrary.
+- **Only the QKV is verified.** `attn.proj`, `linear_fc1`, `linear_fc2` and the
+  merger have no BF16 reference in the checkpoint, so a transposed `[in, out]`
+  layout or a swapped `suh`/`svh` axis in them would not show up in any number
+  above. The advisor's point stands: check **activations**, not weight statistics.
+
+`ops::VisionLayout`'s defaults already are Qwen4's tower, so the geometry needs
+no new case. What is missing is that `VisionSource` has no EXL3 entry, and
+`bindCheckpoint` expects `<name>.weight` and refuses only `.scales`/`.weight_scale`
+-- EXL3 uses `.suh`/`.svh`, so a quantized EXL3 tower slips past that guard and
+fails later on a missing `.weight`.
+
+### Design, not yet built
+
+Decided, not implemented:
+
+- **Resolver: prefer a dense `<stem>.weight`, fall back to `<stem>.trellis`,**
+  behind one `load_dense_weight(name)` boundary, so no downstream code branches
+  on source format. Accept BF16, F16 and F32 dense tensors, not BF16 alone.
+- **Buffering: separate load-time from forward-pass.** Materialize at load for
+  inference residency, or one reusable per-projection scratch (~20 MB, the
+  largest projection) for on-the-fly decode. Not per-block buffers.
+- **`.mul1` is a marker, not a multiplier.** All 31,923 of them hold
+  `0x83DCD12D`, which is already `kMul1Multiplier`; a checkpoint carrying a
+  different value should fail loudly rather than decode silently.
+
+The deeper mismatch: `Exl3Rows.hpp` hardcodes `kFormat = GGUF_FMT_AF4G64` because
+the LM's MoE kernels read af4g64, while the tower's kernels read BF16. So this is
+a third path -- decode to float, round to BF16 -- not a reuse of the LM's.
+
 ## Constraints
 
 - **The Splash server hosting the agent session cannot be stopped casually.** It
