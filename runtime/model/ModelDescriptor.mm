@@ -1329,6 +1329,7 @@ ModelDescriptor describeSourceModel(std::string name, std::string_view targetFor
   if (visionFormat == "none") visionSource = VisionSource::None;
   else if (visionFormat == "safetensors") visionSource = VisionSource::Safetensors;
   else if (visionFormat == "gguf") visionSource = VisionSource::Gguf;
+  else if (visionFormat == "exl3") visionSource = VisionSource::Exl3;
   else throw std::invalid_argument("unsupported vision source format: " + std::string(visionFormat));
   // Without a draft config the descriptor names the family but has no draft
   // (inspectSourceConfiguration), and is not valid; a model root always
@@ -1720,7 +1721,8 @@ void checkVisionSource(std::string_view targetFormat, std::string_view visionFor
   @autoreleasepool {
     const ModelDescriptor descriptor =
         describeSourceModel({}, targetFormat, visionFormat, readObject(config, "upstream model config"), nil);
-    if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf)
+    if (descriptor.visionSource != VisionSource::Safetensors && descriptor.visionSource != VisionSource::Gguf &&
+        descriptor.visionSource != VisionSource::Exl3)
       throw std::invalid_argument("a vision check needs a vision source");
     const VisionLoader tower(root / "vision", descriptor.visionSource, descriptor.vision, contents);
     if (contents == SourceContents::Files) tower.check();

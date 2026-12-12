@@ -42,12 +42,12 @@ template <class Use> constexpr void forEachFamily(Use use) {
 }
 
 // Where a model's weights come from: a safetensors checkpoint (MLX's, Model
-// Optimizer's or compressed-tensors') or a GGUF, prepared into images when it
-// loads. The vision tower is None for a model installed with --language-only.
-// Zero is no source: a descriptor states its sources (makeModelDescriptor),
-// and one that leaves either unset is not valid.
+// Optimizer's, compressed-tensors' or EXL3's trellis) or a GGUF, prepared into
+// images when it loads. The vision tower is None for a model installed with
+// --language-only. Zero is no source: a descriptor states its sources
+// (makeModelDescriptor), and one that leaves either unset is not valid.
 enum class TargetSource : uint8_t { Safetensors = 1, Gguf };
-enum class VisionSource : uint8_t { Safetensors = 1, Gguf, None };
+enum class VisionSource : uint8_t { Safetensors = 1, Gguf, Exl3, None };
 
 // A LoRA adapter the model's root holds beside its target, in lora/
 // (model/LoraAdapter.hpp): a module has `rank`, and its update is `scale`
@@ -186,7 +186,7 @@ struct FamilyFacts final {
 // inspectModelRoot holds its assembly to: config, the target's config.json
 // or the one the installer derives from its GGUF; targetFormat and
 // visionFormat, the source formats its record names (mlx-affine or gguf;
-// none, safetensors or gguf); and draft, once chosen, the DFlash2 draft's
+// none, safetensors, gguf or exl3); and draft, once chosen, the DFlash2 draft's
 // config.json. The installer runs it before any weight download
 // (the engine's model-check command). targetHeaders is the directory of the
 // target's files or their headers as the installer read them: a GGUF's (its
