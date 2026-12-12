@@ -1,5 +1,6 @@
 #include "model/VisionLoader.hpp"
 #include "metal/abi/Vision.h"
+#include "model/Exl3Codec.hpp"
 #include "model/GgufFile.hpp"
 #include "model/InklingVision.hpp"
 #include "model/QwenVision.hpp"
@@ -17,11 +18,13 @@
 #include <functional>
 #include <memory>
 #include <set>
+#include <span>
 #include <system_error>
 
 namespace splash::model {
 namespace {
 
+using vision::Exl3Tensor;
 using vision::Plan;
 using vision::Section;
 
@@ -76,6 +79,17 @@ vision::Input input(std::string name, SourceTensor tensor) {
   return {std::move(name), std::move(tensor)};
 }
 
+// The prefix a safetensors checkpoint gives a tower's tensors: the one whose
+// patch embedding it holds (vision::kCheckpointPrefixes); of none, MLX's,
+// which a refusal then names.
+std::string towerPrefix(const SafetensorsCheckpoint &checkpoint) {
+  const auto holds = [&](std::string_view prefix) {
+    return checkpoint.find(std::string(prefix) + "patch_embed.proj.weight") != nullptr;
+  };
+  const auto found = std::ranges::find_if(vision::kCheckpointPrefixes, holds);
+  return found == std::ranges::end(vision::kCheckpointPrefixes) ? std::string("vision_tower.") : std::string(*found);
+}
+
 // A safetensors checkpoint's unquantized tower, under the prefix whose patch
 // embedding it holds (vision::kCheckpointPrefixes). The patch embedding's
 // order its shape tells: MLX's Conv3d weight [output, frame, patch-row,
@@ -87,15 +101,16 @@ vision::Input input(std::string name, SourceTensor tensor) {
 void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
   const uint64_t p = layout.patchSize;
   const std::string mlxPrefix = "vision_tower.";
-  const auto holds = [&](std::string_view prefix) {
-    return checkpoint.find(std::string(prefix) + "patch_embed.proj.weight") != nullptr;
-  };
-  // Of none, MLX's, which a refusal then names.
-  const auto found = std::ranges::find_if(vision::kCheckpointPrefixes, holds);
-  const std::string prefix =
-      found == std::ranges::end(vision::kCheckpointPrefixes) ? mlxPrefix : std::string(*found);
+  const std::string prefix = towerPrefix(checkpoint);
   for (auto &s : plan.sections) {
     const std::string name = prefix + s.mlx.substr(mlxPrefix.size());
+    // An EXL3 tower's matrices are trellis-packed, not scales-and-codes; this
+    // path reads neither, and the source that decodes them is exl3.
+    const auto stem = name.substr(0, name.rfind('.'));
+    for (const auto &piece : {stem + ".trellis", stem + ".suh", stem + ".svh"})
+      if (const SourceTensor *exl3 = checkpoint.find(piece))
+        throw WeightStoreError("the vision tower is EXL3-quantized (" + piece + " in " + exl3->file->path().string() +
+                               "); its installation records the vision source as exl3, which decodes the trellis");
     const SourceTensor &tensor = vision::checkpointTensor(checkpoint, name);
     const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
         flatPatch{s.rows, 3 * 2 * p * p};
@@ -107,6 +122,88 @@ void bindCheckpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLa
     // A patch embedding in the image's order needs no reordering.
     if (s.patch && tensor.shape != mlxPatch) s.patch = false;
     s.inputs.push_back(input(name, tensor));
+  }
+}
+
+// An EXL3 checkpoint's tower, under the prefix whose patch embedding it holds.
+// Each section's weights as the checkpoint holds them: a dense tensor where it
+// has one (its norms, biases, patch embedding, position table and its
+// attention's qkv, which it stores beside the trellis), and the trellis's
+// packed pieces where it has only that (the attention's output and the MLPs'
+// and the merger's projections, which preparation's writer decodes and rounds
+// to BF16). A dense weight is preferred over a trellis of the same module:
+// the checkpoint's own value rather than a decode of it.
+void bindExl3Checkpoint(const SafetensorsCheckpoint &checkpoint, const ops::VisionLayout &layout, Plan &plan) {
+  const uint64_t p = layout.patchSize;
+  const std::string mlxPrefix = "vision_tower.";
+  const std::string prefix = towerPrefix(checkpoint);
+  for (auto &s : plan.sections) {
+    const std::string name = prefix + s.mlx.substr(mlxPrefix.size());
+    if (s.columns == 1) {
+      // A bias: dense only. A padded bias -- an MLP's up-projection's, which
+      // the checkpoint stores one value per stored row -- holds the section's
+      // rows first; the writer reads only those and zeros the rest.
+      const auto &tensor = checkpoint.require(name);
+      const std::vector<uint64_t> rows{s.rows}, stored{s.storedRows};
+      if (tensor.shape != rows && !(s.storedRows > s.rows && tensor.shape == stored))
+        throw WeightStoreError("vision tensor shape mismatch: " + name);
+      s.inputs.push_back(input(name, tensor));
+      continue;
+    }
+    const auto stem = name.substr(0, name.rfind('.'));
+    if (const SourceTensor *dense = checkpoint.find(stem + ".weight")) {
+      // The checkpoint's own value, preferred over a trellis decode of it. A
+      // patch embedding's order its shape tells, as bindCheckpoint reads it.
+      const std::vector<uint64_t> mlxPatch{s.rows, 2, p, p, 3}, imagePatch{s.rows, 3, 2, p, p},
+          flatPatch{s.rows, 3 * 2 * p * p};
+      const bool matches =
+          s.patch ? dense->shape == mlxPatch || dense->shape == imagePatch || dense->shape == flatPatch
+                  : dense->shape == std::vector<uint64_t>{s.rows, s.columns};
+      if (!matches) throw WeightStoreError("vision tensor shape mismatch: " + stem + ".weight");
+      if (s.patch && dense->shape != mlxPatch) s.patch = false;
+      s.inputs.push_back(input(stem + ".weight", *dense));
+      continue;
+    }
+    // The trellis's packed pieces, which preparation's writer decodes.
+    const SourceTensor *trellis = checkpoint.find(stem + ".trellis");
+    if (!trellis)
+      throw WeightStoreError("vision tensor " + stem + ".weight is missing and no trellis " + stem +
+                             ".trellis beside it: an EXL3 tower holds each matrix as one or the other");
+    const SourceTensor &suh = checkpoint.require(stem + ".suh");
+    const SourceTensor &svh = checkpoint.require(stem + ".svh");
+    const SourceTensor &mul1 = checkpoint.require(stem + ".mul1");
+    if (trellis->dtype != "I16" || suh.dtype != "F16" || svh.dtype != "F16" || mul1.dtype != "I32")
+      throw WeightStoreError("an EXL3 tensor's pieces are an I16 trellis, F16 scales and an I32 mul1: " + stem);
+    // The mul1 marker, not a multiplier: every trellis tensor of the mul1
+    // codebook holds kMul1Multiplier, and one that does not is refused rather
+    // than decoded silently under a codebook this does not have.
+    if (mul1.bytes != 4) throw WeightStoreError("an EXL3 tensor's mul1 is not a scalar: " + stem);
+    uint32_t marker = 0;
+    mul1.read(0, std::span(reinterpret_cast<uint8_t *>(&marker), 4));
+    if (marker != exl3::kMul1Multiplier)
+      throw WeightStoreError("an EXL3 tensor's mul1 marker is " + std::to_string(marker) +
+                             "; this decodes the mul1 codebook only: " + stem);
+    // The slab's own geometry, [columns/16, rows/16, 16*bits], and its scales
+    // one per column and per row -- which also says which side is which: suh
+    // runs along the tensor's columns (its inputs) and svh along its rows (its
+    // outputs).
+    if (trellis->shape.size() != 3 || trellis->shape[2] % 16)
+      throw WeightStoreError("an EXL3 trellis is [columns/16, rows/16, 16*bits]: " + stem);
+    const uint32_t columns = uint32_t(trellis->shape[0]) * 16, rows = uint32_t(trellis->shape[1]) * 16;
+    const uint32_t bits = uint32_t(trellis->shape[2]) / 16;
+    if (bits < 1 || bits > 8) throw WeightStoreError("an EXL3 tensor's bits must be 1 to 8: " + stem);
+    if (suh.shape != std::vector<uint64_t>{columns} || svh.shape != std::vector<uint64_t>{rows})
+      throw WeightStoreError("an EXL3 tensor's scales are one per column and per row of its trellis: " + stem);
+    // The decode's geometry against the section's: whole 128x128 tiles (the
+    // Hadamard's), at least the section's rows and columns, at most its stored
+    // ones -- a quantization pads to whole tiles, and the writer drops the
+    // padding, which the Hadamard mixes with the tensor's own last tile.
+    if (rows % 128 || columns % 128 || rows < s.rows || columns < s.columns || rows > s.storedRows ||
+        columns > s.storedColumns)
+      throw WeightStoreError("an EXL3 tensor's " + std::to_string(rows) + "x" + std::to_string(columns) + " does not"
+                          + " hold section " + name + "'s " + std::to_string(s.rows) + "x" + std::to_string(s.columns));
+    s.exl3 = true;
+    s.inputs.push_back({stem + ".trellis", {}, Exl3Tensor{*trellis, suh, svh, rows, columns, bits}});
   }
 }
 
@@ -202,13 +299,18 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
     planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     if (inkling) bindInklingCheckpoint(*planned->checkpoint, layout, planned->plan);
     else bindCheckpoint(*planned->checkpoint, layout, planned->plan);
+  } else if (source == VisionSource::Exl3) {
+    // An EXL3 checkpoint is safetensors shards too: the same reader, and a
+    // binder that resolves each matrix to its dense tensor or its trellis.
+    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory);
+    bindExl3Checkpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
     const GgufFile mmproj(std::array<WeightSource *, 1>{planned->mmproj.get()}, contents);
     if (inkling) bindInklingMmproj(mmproj, layout, planned->plan);
     else bindMmproj(mmproj, layout, planned->plan);
   } else {
-    throw WeightStoreError("only MLX and GGUF vision sources are written into images");
+    throw WeightStoreError("only MLX, GGUF and EXL3 vision sources are written into images");
   }
   planned_ = std::move(planned);
 }
