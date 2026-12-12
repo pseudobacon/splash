@@ -5,7 +5,8 @@ a fresh session in this folder can pick it up without re-deriving anything.
 Everything marked *verified* was measured, not assumed; the commands to reproduce
 are given.
 
-Last updated 10 Dec, after 12 commits. Prior sessions: `01a258bb` (cwd
+Last updated 13 Dec: the vision tower loads from an EXL3 checkpoint and is
+verified. Before that, 10 Dec, after 12 commits. Prior sessions: `01a258bb` (cwd
 `/Users/cwong/ai/splash`) and `01a25bc2` (this folder).
 
 ## What this is for
@@ -250,28 +251,75 @@ conclusion:
   above. The advisor's point stands: check **activations**, not weight statistics.
 
 `ops::VisionLayout`'s defaults already are Qwen4's tower, so the geometry needs
-no new case. What is missing is that `VisionSource` has no EXL3 entry, and
-`bindCheckpoint` expects `<name>.weight` and refuses only `.scales`/`.weight_scale`
--- EXL3 uses `.suh`/`.svh`, so a quantized EXL3 tower slips past that guard and
-fails later on a missing `.weight`.
+no new case. What was missing was that `VisionSource` had no EXL3 entry, and
+`bindCheckpoint` expected `<name>.weight` and refused only `.scales`/`.weight_scale`
+-- EXL3 uses `.suh`/`.svh`, so a quantized EXL3 tower slipped past that guard and
+failed later on a missing `.weight`. All three are addressed (below).
 
-### Design, not yet built
+### What was built, and verified (13 Dec)
 
-Decided, not implemented:
+The design above is built, with two deliberate deviations:
 
-- **Resolver: prefer a dense `<stem>.weight`, fall back to `<stem>.trellis`,**
-  behind one `load_dense_weight(name)` boundary, so no downstream code branches
-  on source format. Accept BF16, F16 and F32 dense tensors, not BF16 alone.
-- **Buffering: separate load-time from forward-pass.** Materialize at load for
-  inference residency, or one reusable per-projection scratch (~20 MB, the
-  largest projection) for on-the-fly decode. Not per-block buffers.
-- **`.mul1` is a marker, not a multiplier.** All 31,923 of them hold
-  `0x83DCD12D`, which is already `kMul1Multiplier`; a checkpoint carrying a
-  different value should fail loudly rather than decode silently.
+- **The resolver** is `VisionLoader.cpp`'s `bindExl3Checkpoint`: a dense
+  `<stem>.weight` where the checkpoint holds one (its norms, biases, patch
+  embedding, position table and its attention's qkv, which it stores beside the
+  trellis), the trellis's packed pieces where it holds only that. BF16, F16 and
+  F32 dense tensors are accepted, as decided. The stacked q/k/v trellis fallback
+  is NOT built: the checkpoint's dense `qkv.weight` exists and the resolver
+  prefers it, and a tower lacking one gets a clear refusal naming the missing
+  tensor rather than an untestable code path.
+- **The buffering** is the writer's own: one task per trellis input
+  (`addExl3Tasks`, VisionPreparation.cpp), which reads the input's pieces once
+  and decodes its rows a 128-row strip at a time into a per-thread scratch
+  (`Staging`, ~2.4 MB for the widest projection), rounding each value to BF16
+  with `roundBfloat16`. The decode's padding rows/columns -- which the Hadamard
+  mixes with the tensor's own last tile, so they are NOT zero -- are dropped,
+  not written; the image's padded regions are zeroed as everywhere else. Every
+  trellis side is a whole 128 tile (the quantization padded fc1/fc2 to 4352),
+  which `reconstructRows` requires.
+- **`.mul1`** is checked at bind time against `kMul1Multiplier` and refused
+  loudly otherwise, as decided. The suh/svh shapes are checked against the
+  trellis's geometry, which also pins the orientation: suh runs along the
+  tensor's columns (its inputs), svh along its rows (its outputs).
+- The third path is real: the tower's kernels read BF16, so the writer decodes
+  to float and rounds -- not the LM's af4g64 requantization. `Exl3Rows.hpp` is
+  untouched.
+- **The source is wired end to end**: `VisionSource::Exl3`; the record's
+  `vision_format` "exl3" (`describeSourceModel`, `checkVisionSource`,
+  `planVisionLoader`, `install/assembly.py`'s `VISION_FORMATS`); and the
+  installer's `mlx_target` picks it from `quantization_config.quant_method ==
+  "exl3"`. The safetensors path's quantization guard now names `.trellis`/`.suh`/`.svh`,
+  so a mislabelled EXL3 tower fails saying so instead of on a missing `.weight`.
+- **Padded biases**: the checkpoint stores `linear_fc1.bias` at [4352], one
+  value per stored row; the binder accepts `{rows}` or `{storedRows}` and the
+  writer reads only the section's rows.
 
-The deeper mismatch: `Exl3Rows.hpp` hardcodes `kFormat = GGUF_FMT_AF4G64` because
-the LM's MoE kernels read af4g64, while the tower's kernels read BF16. So this is
-a third path -- decode to float, round to BF16 -- not a reuse of the LM's.
+Verified, all on this checkpoint:
+
+- `build/splash vision-check mlx-affine exl3 <config.json> <root>` passes: the
+  bind and the full ~902 MB image write, 333 sections.
+- `exl3-vision-probe <checkpoint> image` (dev/tools/exl3/vision_probe.cpp,
+  built with
+  `xcrun -sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Iruntime -mmacosx-version-min=26.4 dev/tools/exl3/vision_probe.cpp build/engine/libsplash.a -framework Foundation -framework Metal -framework IOKit -framework IOSurface -o build/engine-tests/exl3-vision-probe`):
+  every section against the checkpoint's own tensors -- dense sections bit for
+  bit, trellis sections against the probe's independent decode rounded to BF16
+  (the writer's strip decode shares the codec's primitives, so any difference
+  is the writer's) -- **446,571,248 values compared, 0 differ, 0 padding values
+  not zero**, every decode finite and non-degenerate, two writes identical.
+  (The probe first caught a bug in itself: its local `roundBfloat16` returns
+  the rounded float, not the bits; the image was right.)
+- `prepare_local_model` without `language_only` installs the checkpoint with
+  `vision_format: "exl3"`; the tower's 987 tensors all live in shard 3, the
+  only shard vision/ links.
+- Regressions: `vision-preparation` PASS, `exl3-codec` 7 cases, `exl3-rows` 6,
+  `exl3-repack` all pass.
+
+Still open, as before: only the QKV has a dense reference in the checkpoint, so
+`attn.proj`/`fc1`/`fc2`/merger decode correctness rests on the codec (verified
+against QKV) and the writer's own logic (verified against the codec's decode).
+The final word is an **activations check at serve time**: serve with vision
+(`VISION=1` in run-exl3.sh, ~2 GB more resident than language-only) and compare
+a greedy continuation against mlxl3's.
 
 ## Constraints
 
@@ -315,6 +363,7 @@ a third path -- decode to float, round to BF16 -- not a reuse of the LM's.
 | --- | --- |
 | `test-engine-cpu` | **passed in full**, zero recorded failures, several times |
 | the EXL3 suites | `exl3-codec` 7 cases, `exl3-rows` 6, `exl3-repack` 4 checks, `float-values` — all agree with the reference |
+| the EXL3 vision tower (13 Dec) | **verified**: `vision-check` passes; the probe's image mode compares all 333 sections (446,571,248 values) against the checkpoint — 0 differ, padding zero, deterministic; `prepare_local_model` installs it with `vision_format: "exl3"` |
 | the loading-path Metal subset | **10/10 passed in 2:36** — `gguf-preparation`, `gguf-dequant`, `gguf-rotation`, `draft-preparation`, `expert-store`, `qwen4-kernels` x2, `inkling2-target` x2, `model-loading` |
 | the whole 52-invocation Metal suite | **never completed.** 13 passed and 1 false failure before it was stopped; the four slowest jobs are shader sweeps this port cannot affect, since no `.metal` file was touched |
 | `test-real` (the model oracle) | **never run.** It needs ~32 GB and the harness server down |
