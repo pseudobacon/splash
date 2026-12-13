@@ -47,12 +47,13 @@ inline constexpr uint32_t kFormat = GGUF_FMT_AF4G64;
 // bits, not widened floats: decodeTensor widens them, and a caller that
 // pre-widened them would have its values read as bit patterns.
 struct Tensor final {
-  const int16_t *trellis = nullptr;  // [columns/16, rows/16, 16*bits]
+  const int16_t *trellis = nullptr;  // [columns/16, rows/16, 16*bits + 8*half]
   const uint16_t *suh = nullptr;     // [columns], one scale per input column
   const uint16_t *svh = nullptr;     // [rows], one scale per output row
   uint32_t rows = 0;                 // N
   uint32_t columns = 0;              // K
-  uint32_t bits = 0;                 // the trellis's bits per weight
+  uint32_t bits = 0;                 // the trellis's integer bits per weight
+  bool half = false;                 // a half bit per weight on top of bits (3.5, etc.)
 };
 
 namespace detail {
@@ -72,6 +73,7 @@ struct StripCache {
   const uint16_t *suh = nullptr;
   const uint16_t *svh = nullptr;
   uint32_t rows = 0, columns = 0, bits = 0;
+  bool half = false;
   uint32_t stripRow = 0;
   std::vector<float> weights;  // 128 * columns
 };
@@ -87,7 +89,8 @@ inline StripCache &stripCache() noexcept {
   StripCache &cache = stripCache();
   const bool held = cache.trellis == tensor.trellis && cache.suh == tensor.suh && cache.svh == tensor.svh &&
                     cache.rows == tensor.rows && cache.columns == tensor.columns && cache.bits == tensor.bits &&
-                    cache.stripRow == stripRow && cache.weights.size() == size_t(128) * tensor.columns;
+                    cache.half == tensor.half && cache.stripRow == stripRow &&
+                    cache.weights.size() == size_t(128) * tensor.columns;
   if (held) return cache.weights;
 
   std::vector<float> suhWide(tensor.columns), svhWide(128);
@@ -100,9 +103,10 @@ inline StripCache &stripCache() noexcept {
   cache.rows = tensor.rows;
   cache.columns = tensor.columns;
   cache.bits = tensor.bits;
+  cache.half = tensor.half;
   cache.stripRow = stripRow;
   cache.weights.assign(size_t(128) * tensor.columns, 0.0f);
-  decodeRotatedRows(tensor.trellis, tensor.rows, tensor.columns, tensor.bits, stripRow, stripRow + 128,
+  decodeRotatedRows(tensor.trellis, tensor.rows, tensor.columns, tensor.bits, tensor.half, stripRow, stripRow + 128,
                     cache.weights.data());
   reconstructRows(cache.weights.data(), 128, tensor.columns, suhWide.data(), svhWide.data());
   return cache.weights;
@@ -125,7 +129,8 @@ inline void rowsToAf4g64(const Tensor &tensor, uint64_t first, uint64_t count, u
   const QuantFormat &format = kQuantFormats[kFormat];
   if (tensor.rows % kTile || tensor.columns % kTile)
     throw std::invalid_argument("EXL3's Hadamard tiles are 128x128, so both sides must be whole tiles");
-  if (tensor.bits < 1 || tensor.bits > 8) throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8");
+  if (tensor.bits < 1 || tensor.bits > (tensor.half ? 3 : 8))
+    throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8, or 1 to 3 with a half bit");
   if (!tensor.trellis || !tensor.suh || !tensor.svh) throw std::invalid_argument("an EXL3 tensor is missing a piece");
   if (first > tensor.rows || count > tensor.rows - first) throw std::invalid_argument("EXL3 rows are out of bounds");
   if (column % kTile || span == 0 || span % kTile || column > tensor.columns || span > tensor.columns - column)

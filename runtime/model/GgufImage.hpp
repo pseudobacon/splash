@@ -136,6 +136,12 @@ struct Exl3Source {
   // not divide the heads, so a head straddles shards and a shard-local row would
   // pick the wrong head for every row past the first.
   uint64_t globalRowBase = 0;
+  // A half-integer bitrate: bits holds the integer part of the trellis's bits per
+  // weight and this adds a half to it (3.5 / 2.5 / 1.5, mul1 codebook only). The
+  // trellis depth is 8 * (2 * bits + half), so a depth-56 slab is bits=3, half=true.
+  // Added last, as signs and the n-gram pieces were, so a positional aggregate
+  // initializer that stops at bits still builds an integer-rate source.
+  bool half = false;
 };
 // Whether a quantized safetensors tensor may be in a format: MLX affine,
 // mxfp4, mxfp8, nvfp4, fp8 (of either block size) or a zero-point format.

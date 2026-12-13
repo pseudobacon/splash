@@ -57,6 +57,10 @@ struct Exl3Tensor {
   SourceTensor suh;
   SourceTensor svh;
   uint32_t rows = 0, columns = 0, bits = 0;
+  // A half-integer bitrate: the trellis depth is 16*bits + 8*half (a depth-56
+  // slab is bits=3, half=true, 3.5 bits). Added last so the initializer in
+  // VisionLoader that stops at bits still builds an integer-rate tensor.
+  bool half = false;
 };
 
 // A source tensor and the name it has in its file, or, for an EXL3 trellis

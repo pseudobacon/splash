@@ -877,9 +877,17 @@ private:
       return exl3RingRows(module, *signs, trellis, rows, columns);
     const SourceTensor &suh = require(module + ".suh", {"F16"}, {columns});
     const SourceTensor &svh = require(module + ".svh", {"F16"}, {rows});
+    // The trellis depth is 8 * k2, k2 = 2 * bits + half in exllamav3's half-bit
+    // units: an even k2 is an integer rate 1..8, an odd k2 a half rate whose
+    // integer part is 1..3 (1.5 / 2.5 / 3.5 bits, mul1 codebook only). A depth of
+    // 56 is therefore k2=7, bits=3, half=true.
+    const uint64_t depth = trellis.shape.size() == 3 ? trellis.shape[2] : 0;
+    const uint32_t k2 = uint32_t(depth / 8);
+    const bool half = k2 % 2 != 0;
+    const uint32_t bits = half ? (k2 - 1) / 2 : k2 / 2;
     if (trellis.dtype != "I16" || trellis.shape.size() != 3 || columns % 128 || rows % 128 ||
-        trellis.shape[0] != columns / 16 || trellis.shape[1] != rows / 16 || trellis.shape[2] % 16 ||
-        trellis.shape[2] / 16 < 1 || trellis.shape[2] / 16 > 8)
+        trellis.shape[0] != columns / 16 || trellis.shape[1] != rows / 16 || depth % 8 ||
+        bits < 1 || bits > (half ? 3 : 8))
       throw WeightStoreError("an EXL3 tensor's trellis does not match its sides: " + module);
     const QuantFormat &format = kQuantFormats[GGUF_FMT_AF4G64];
     TensorRows source;
@@ -888,8 +896,8 @@ private:
     source.rows = rows;
     // rowBytes names the destination's native rows for a source that builds one.
     source.rowBytes = ggufRowBytes(format, columns);
-    source.exl3 = gguf::Exl3Source{&trellis, &suh, &svh, uint32_t(rows), uint32_t(columns),
-                             uint32_t(trellis.shape[2] / 16)};
+    source.exl3 = gguf::Exl3Source{&trellis, &suh, &svh, uint32_t(rows), uint32_t(columns), bits};
+    source.exl3.half = half;
     return source;
   }
 

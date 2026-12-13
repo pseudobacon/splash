@@ -155,6 +155,37 @@ inline void unpackTile(const uint16_t *tile, uint32_t bits, uint16_t *states) {
   }
 }
 
+// One tile's 256 packed words as its 256 raw states, at a half-integer rate
+// (bits + 0.5, mul1 codebook only): dq8_half's scalar equivalent, walked the
+// way frac.cu's unpack_trellis_frac_kernel does. Even ring positions add `bits`
+// bits and odd positions `bits + 1`, so a tile spans 256*bits + 128 ring bits
+// (8*bits + 4 uint32 words) and position i's 16-bit window is ring bits
+// [S(i) - 16, S(i)) read MSB first, S(i) the prefix sum of those widths, the
+// ring wrapping tail-biting. This is the same window convention unpackTile reads
+// at an integer rate -- little-endian words, ring bit 0 at word 0's MSB -- so
+// decodeRotatedRows picks either by `half` and the rest of the decode is shared.
+inline void unpackTileHalf(const uint16_t *tile, uint32_t bits, uint16_t *states) {
+  const uint32_t ringBits = 256 * bits + 128;    // R = 256 * (bits + 0.5)
+  const uint32_t wordsPerRing = ringBits / 32;   // 8*bits + 4 uint32 per tile
+  // decodeRotatedRows refuses a half width outside 1..3, which keeps this bound.
+  if (bits < 1 || bits > 3) throw std::invalid_argument("an EXL3 half-bit tile is 1.5 to 3.5 bits wide");
+  uint32_t words[64];
+  for (uint32_t i = 0; i < wordsPerRing; ++i) {
+    const uint16_t low = tile[2 * i], high = tile[2 * i + 1];
+    words[i] = uint32_t(low) | (uint32_t(high) << 16);  // little-endian, as stored
+  }
+  uint32_t s = 0;  // S(i), the prefix sum of D(j) = bits + (j & 1)
+  for (uint32_t t = 0; t < 256; ++t) {
+    s += bits + (t & 1);                    // S(t) = D(0) + ... + D(t)
+    int32_t start = int32_t(s) - 16;        // the window is ring bits [S(t) - 16, S(t))
+    start %= int32_t(ringBits);             // wrap the tail-biting ring into [0, R)
+    if (start < 0) start += int32_t(ringBits);
+    const uint32_t wi = uint32_t(start) >> 5, o = uint32_t(start) & 31;
+    const uint64_t v = (uint64_t(words[wi]) << 32) | uint64_t(words[(wi + 1) % wordsPerRing]);
+    states[t] = uint16_t((v >> (48 - o)) & 0xFFFFu);  // MSB first, as frac.cu's frac_window
+  }
+}
+
 // ---------------------------------------------------------------------------
 // the Hadamard
 // ---------------------------------------------------------------------------
@@ -212,14 +243,15 @@ inline void rotateTile128(float *tile, uint32_t leading) noexcept {
 // The pointers are typed rather than void because the slab and the two scales
 // are three different integer widths of the same 16 bits, and a caller that
 // widened a scale before passing it would otherwise compile and decode noise.
-inline void decodeRotatedRows(const int16_t *trellis, uint32_t rows, uint32_t columns, uint32_t bits,
+inline void decodeRotatedRows(const int16_t *trellis, uint32_t rows, uint32_t columns, uint32_t bits, bool half,
                               uint32_t rowBegin, uint32_t rowEnd, float *out) {
   if (rows % 16 || columns % 16) throw std::invalid_argument("an EXL3 tensor's sides must be whole 16x16 tiles");
-  if (bits < 1 || bits > 8) throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8");
+  if (bits < 1 || bits > (half ? 3 : 8))
+    throw std::invalid_argument("an EXL3 tensor's bits must be 1 to 8, or 1 to 3 with a half bit");
   if (rowBegin % 16 || rowEnd % 16 || rowEnd > rows || rowBegin > rowEnd)
     throw std::invalid_argument("an EXL3 row range must be whole 16x16 tiles inside the tensor");
   const uint32_t columnTiles = columns / 16, rowTiles = rows / 16;
-  const uint32_t tileWords = 16 * bits;  // uint16 per tile
+  const uint32_t tileWords = half ? 16 * bits + 8 : 16 * bits;  // uint16 per tile; a half adds 8
   const uint16_t *slab = reinterpret_cast<const uint16_t *>(trellis);
 
   const std::vector<uint32_t> &perm = tensorCorePerm();
@@ -229,7 +261,8 @@ inline void decodeRotatedRows(const int16_t *trellis, uint32_t rows, uint32_t co
   for (uint32_t kt = 0; kt < columnTiles; ++kt) {
     for (uint32_t nt = rowBegin / 16; nt < rowEnd / 16; ++nt) {
       const uint16_t *words = slab + (size_t(kt) * rowTiles + nt) * tileWords;
-      unpackTile(words, bits, states.data());
+      if (half) unpackTileHalf(words, bits, states.data());
+      else unpackTile(words, bits, states.data());
       for (uint32_t p = 0; p < 256; ++p) tile[perm[p]] = decodeMul1(states[p]);
       // A tile's own first index runs along the tensor's COLUMNS and its second
       // along its ROWS, the reverse of how the slab is ordered: the slab's
@@ -242,9 +275,9 @@ inline void decodeRotatedRows(const int16_t *trellis, uint32_t rows, uint32_t co
 }
 
 [[nodiscard]] inline std::vector<float> decodeRotated(const int16_t *trellis, uint32_t rows, uint32_t columns,
-                                                      uint32_t bits) {
+                                                      uint32_t bits, bool half = false) {
   std::vector<float> out(size_t(rows) * columns, 0.0f);
-  decodeRotatedRows(trellis, rows, columns, bits, 0, rows, out.data());
+  decodeRotatedRows(trellis, rows, columns, bits, half, 0, rows, out.data());
   return out;
 }
 
@@ -292,8 +325,9 @@ inline void reconstructRows(float *out, uint32_t rows, uint32_t columns, const f
 // them, and a caller that pre-widened them would have its values read as bit
 // patterns.
 [[nodiscard]] inline std::vector<float> decodeTensor(const int16_t *trellis, uint32_t rows, uint32_t columns,
-                                                     uint32_t bits, const uint16_t *suh, const uint16_t *svh) {
-  const std::vector<float> rotated = decodeRotated(trellis, rows, columns, bits);
+                                                     uint32_t bits, const uint16_t *suh, const uint16_t *svh,
+                                                     bool half = false) {
+  const std::vector<float> rotated = decodeRotated(trellis, rows, columns, bits, half);
   std::vector<float> suhWide(columns), svhWide(rows);
   for (uint32_t i = 0; i < columns; ++i) suhWide[i] = fromHalf(suh[i]);
   for (uint32_t i = 0; i < rows; ++i) svhWide[i] = fromHalf(svh[i]);

@@ -183,15 +183,20 @@ void bindExl3Checkpoint(const SafetensorsCheckpoint &checkpoint, const ops::Visi
     if (marker != exl3::kMul1Multiplier)
       throw WeightStoreError("an EXL3 tensor's mul1 marker is " + std::to_string(marker) +
                              "; this decodes the mul1 codebook only: " + stem);
-    // The slab's own geometry, [columns/16, rows/16, 16*bits], and its scales
+    // The slab's own geometry, [columns/16, rows/16, 16*bits + 8*half], and its scales
     // one per column and per row -- which also says which side is which: suh
     // runs along the tensor's columns (its inputs) and svh along its rows (its
     // outputs).
-    if (trellis->shape.size() != 3 || trellis->shape[2] % 16)
-      throw WeightStoreError("an EXL3 trellis is [columns/16, rows/16, 16*bits]: " + stem);
+    if (trellis->shape.size() != 3 || trellis->shape[2] % 8)
+      throw WeightStoreError("an EXL3 trellis is [columns/16, rows/16, 16*bits + 8*half]: " + stem);
     const uint32_t columns = uint32_t(trellis->shape[0]) * 16, rows = uint32_t(trellis->shape[1]) * 16;
-    const uint32_t bits = uint32_t(trellis->shape[2]) / 16;
-    if (bits < 1 || bits > 8) throw WeightStoreError("an EXL3 tensor's bits must be 1 to 8: " + stem);
+    // The depth is 8 * k2, k2 = 2*bits + half: an even k2 an integer rate 1..8,
+    // an odd k2 a half rate whose integer part is 1..3 (a depth-56 slab is 3.5).
+    const uint32_t k2 = uint32_t(trellis->shape[2]) / 8;
+    const bool half = k2 % 2 != 0;
+    const uint32_t bits = half ? (k2 - 1) / 2 : k2 / 2;
+    if (bits < 1 || bits > (half ? 3 : 8))
+      throw WeightStoreError("an EXL3 tensor's bits must be 1 to 8, or 1 to 3 with a half bit: " + stem);
     if (suh.shape != std::vector<uint64_t>{columns} || svh.shape != std::vector<uint64_t>{rows})
       throw WeightStoreError("an EXL3 tensor's scales are one per column and per row of its trellis: " + stem);
     // The decode's geometry against the section's: whole 128x128 tiles (the
@@ -203,7 +208,7 @@ void bindExl3Checkpoint(const SafetensorsCheckpoint &checkpoint, const ops::Visi
       throw WeightStoreError("an EXL3 tensor's " + std::to_string(rows) + "x" + std::to_string(columns) + " does not"
                           + " hold section " + name + "'s " + std::to_string(s.rows) + "x" + std::to_string(s.columns));
     s.exl3 = true;
-    s.inputs.push_back({stem + ".trellis", {}, Exl3Tensor{*trellis, suh, svh, rows, columns, bits}});
+    s.inputs.push_back({stem + ".trellis", {}, Exl3Tensor{*trellis, suh, svh, rows, columns, bits, half}});
   }
 }
 

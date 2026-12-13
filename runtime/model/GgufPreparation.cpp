@@ -416,7 +416,7 @@ void readExl3Rows(const gguf::TensorRows &rows, uint64_t start, uint64_t count, 
   const exl3::Tensor tensor{reinterpret_cast<const int16_t *>(trellis.data()),
                             reinterpret_cast<const uint16_t *>(suh.data()),
                             reinterpret_cast<const uint16_t *>(svh.data()), source.rows, source.columns,
-                            source.bits};
+                            source.bits, source.half};
   exl3::rowsToAf4g64(tensor, start, count, firstColumn, columns, to);
 }
 

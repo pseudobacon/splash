@@ -170,7 +170,7 @@ void addExl3Tasks(uint8_t *image, const Section &s, std::vector<std::function<vo
     tasks.push_back([&s, image, part, partRows](Staging &staging) {
       const Input &in = s.inputs[part];
       const Exl3Tensor &x = *in.exl3;
-      if (!x.trellis.file || !x.suh.file || !x.svh.file || x.bits < 1 || x.bits > 8)
+      if (!x.trellis.file || !x.suh.file || !x.svh.file || x.bits < 1 || x.bits > (x.half ? 3 : 8))
         throw WeightStoreError("an EXL3 vision tensor is missing a piece or holds an impossible width: " + in.name);
       // The pieces, read once for the input's whole decode.
       if (staging.exl3Trellis.size() < x.trellis.bytes) staging.exl3Trellis.resize(x.trellis.bytes);
@@ -193,7 +193,7 @@ void addExl3Tasks(uint8_t *image, const Section &s, std::vector<std::function<vo
       for (uint32_t stripRow = 0; stripRow < partRows; stripRow += 128) {
         const uint32_t count = std::min(128u, partRows - stripRow);
         exl3::decodeRotatedRows(reinterpret_cast<const int16_t *>(staging.exl3Trellis.data()), x.rows, x.columns,
-                                x.bits, stripRow, stripRow + 128, staging.exl3Strip.data());
+                                x.bits, x.half, stripRow, stripRow + 128, staging.exl3Strip.data());
         exl3::reconstructRows(staging.exl3Strip.data(), 128, x.columns, staging.exl3SuhWide.data(),
                               staging.exl3SvhWide.data() + stripRow);
         for (uint32_t r = 0; r < count; ++r) {
