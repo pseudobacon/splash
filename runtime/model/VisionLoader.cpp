@@ -176,13 +176,17 @@ void bindExl3Checkpoint(const SafetensorsCheckpoint &checkpoint, const ops::Visi
       throw WeightStoreError("an EXL3 tensor's pieces are an I16 trellis, F16 scales and an I32 mul1: " + stem);
     // The mul1 marker, not a multiplier: every trellis tensor of the mul1
     // codebook holds kMul1Multiplier, and one that does not is refused rather
-    // than decoded silently under a codebook this does not have.
+    // than decoded silently under a codebook this does not have. The marker is
+    // a value, which a checkpoint of headers alone does not hold, so it is read
+    // only when the files hold values; headers alone check the structure.
     if (mul1.bytes != 4) throw WeightStoreError("an EXL3 tensor's mul1 is not a scalar: " + stem);
-    uint32_t marker = 0;
-    mul1.read(0, std::span(reinterpret_cast<uint8_t *>(&marker), 4));
-    if (marker != exl3::kMul1Multiplier)
-      throw WeightStoreError("an EXL3 tensor's mul1 marker is " + std::to_string(marker) +
-                             "; this decodes the mul1 codebook only: " + stem);
+    if (checkpoint.holdsValues()) {
+      uint32_t marker = 0;
+      mul1.read(0, std::span(reinterpret_cast<uint8_t *>(&marker), 4));
+      if (marker != exl3::kMul1Multiplier)
+        throw WeightStoreError("an EXL3 tensor's mul1 marker is " + std::to_string(marker) +
+                               "; this decodes the mul1 codebook only: " + stem);
+    }
     // The slab's own geometry, [columns/16, rows/16, 16*bits + 8*half], and its scales
     // one per column and per row -- which also says which side is which: suh
     // runs along the tensor's columns (its inputs) and svh along its rows (its
@@ -307,7 +311,7 @@ VisionLoader::VisionLoader(const std::filesystem::path &directory, VisionSource 
   } else if (source == VisionSource::Exl3) {
     // An EXL3 checkpoint is safetensors shards too: the same reader, and a
     // binder that resolves each matrix to its dense tensor or its trellis.
-    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory);
+    planned->checkpoint = std::make_unique<SafetensorsCheckpoint>(directory, contents);
     bindExl3Checkpoint(*planned->checkpoint, layout, planned->plan);
   } else if (source == VisionSource::Gguf) {
     planned->mmproj = std::make_unique<WeightSource>(directory / "mmproj.gguf");
